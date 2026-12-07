@@ -6,6 +6,7 @@ Phase 2 - 通用离子信号 CNN 训练脚本（适配物理频宽 + 二阶 Savi
 
 import argparse
 import os
+import re
 import time
 from typing import List, Tuple
 
@@ -24,16 +25,20 @@ from core.cnn_detector import (
     preprocess_spectrum,
 )
 
+_DATASET_SPEC_RE = re.compile(r"^(?P<csv>(?:[A-Za-z]:[/\\])?[^:|;]+)[:|;](?P<dir>.+)$")
 
 def parse_dataset_specs(specs: List[str]) -> Tuple[List[str], List[int]]:
-    """解析多个 'csv_path:data_dir' 参数，合并标注数据。"""
+    """解析多个 'csv_path:data_dir' 参数，兼容 Windows 盘符 (C:/...) 与 Linux 路径。"""
     file_paths: List[str] = []
     labels: List[int] = []
 
     for spec in specs:
-        if ":" not in spec:
+        m = _DATASET_SPEC_RE.match(spec.strip())
+        if not m:
             raise ValueError(f"数据集参数格式错误，应为 'csv_path:data_dir'，收到: {spec}")
-        csv_path, data_dir = spec.split(":", 1)
+        csv_path = m.group("csv").strip()
+        data_dir = m.group("dir").strip()
+
         df = pd.read_csv(csv_path, sep=None, engine="python")
         matched = 0
         for _, row in df.iterrows():
@@ -49,7 +54,6 @@ def parse_dataset_specs(specs: List[str]) -> Tuple[List[str], List[int]]:
         print(f"[Dataset] {csv_path} -> 成功匹配 {matched} 个有效样本")
 
     return file_paths, labels
-
 
 class UniversalSpectrumDataset(Dataset):
     def __init__(
