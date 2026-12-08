@@ -18,8 +18,8 @@ paths:
   state_ledger_path: "/mnt/nas_results/8226_ion_csv/_pipeline_state.jsonl"
 
 step1_cnn:
-  # 放行阈值：0.35~0.40 可在几乎零漏检前提下过滤纯本底空注入
-  threshold: 0.35
+  # 放行阈值：0.5 可在几乎零漏检前提下过滤纯本底空注入
+  threshold: 0.5
   device: "cpu"
 
 step2_reconstruct:
