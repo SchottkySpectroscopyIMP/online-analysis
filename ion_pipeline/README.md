@@ -53,3 +53,22 @@ python test_phase3.py \
 	--npz /path/to/injection_spectrogram.npz \
 	--lam 1e8
 ```
+3. step 1->2-3:
+```powershell
+# test the first 3 .data files & debug
+python run_pipeline.py \ 
+	--config config.yaml\
+	--mode batch \
+	--seq-range 0 2 \
+	--debug
+```
+
+- offline:
+```powershell
+python run_pipeline.py --config config.yaml --mode batch
+```
+
+- online:
+```powershell
+python run_pipeline.py --config config.yaml --mode watch
+```
