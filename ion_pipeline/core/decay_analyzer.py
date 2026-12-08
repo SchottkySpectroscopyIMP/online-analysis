@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Phase 4b - Step 3 精细离子信息与衰变时间提取模块
-整合瀑布图初筛、IQ 包络解调、子母核配对（含二级衰变链 exist_state=3）与 erf 阶跃精确拟合。
+整合瀑布图初筛、基带校准 IQ 包络解调、子母核配对（含二级衰变链 exist_state=3）与 erf 阶跃精确拟合。
 """
 
 import os
@@ -50,13 +50,31 @@ def _get_butter_coeffs(bw: float, fs_val: float, order: int = 4) -> Tuple[np.nda
         return coeffs
 
 
-def extract_envelope(data: np.ndarray, center_freq: float, bw: float, fs_val: float, order: int = 4) -> np.ndarray:
-    """下变频 + 零相位 Butterworth 低通滤波提取指定频率处的时域信号包络。"""
+def _to_baseband_freq(peak_freq: float, rf_center_freq: float, fs_val: float) -> float:
+    """
+    将频谱上的射频绝对频率 (Hz) 转换为原始 IQ 数据的基带频率偏移 (Hz)。
+    防止 rf_center_freq 非 fs_val 整数倍时直接用射频频率下变频引发混叠失真。
+    """
+    if rf_center_freq > 0.0 and abs(peak_freq - rf_center_freq) <= fs_val:
+        return float(peak_freq - rf_center_freq)
+    return float(peak_freq)
+
+
+def extract_envelope(
+    data: np.ndarray,
+    peak_freq: float,
+    bw: float,
+    fs_val: float,
+    rf_center_freq: float = 0.0,
+    order: int = 4,
+) -> np.ndarray:
+    """基带频率校准 + 下变频 + 零相位 Butterworth 低通滤波提取指定频率处的时域包络。"""
     if data is None or len(data) < 4 or fs_val <= 0:
         return np.array([], dtype=np.float64)
     n = len(data)
+    bb_freq = _to_baseband_freq(peak_freq, rf_center_freq, fs_val)
     t = np.arange(n, dtype=np.float64) / fs_val
-    shifted = data * np.exp(-1j * 2.0 * np.pi * center_freq * t)
+    shifted = data * np.exp(-1j * 2.0 * np.pi * bb_freq * t)
     b, a = _get_butter_coeffs(bw, fs_val, order=order)
     real_filt = filtfilt(b, a, np.real(shifted))
     imag_filt = filtfilt(b, a, np.imag(shifted))
@@ -87,6 +105,7 @@ def compute_precise_chain_decay(
     raw_data: np.ndarray,
     raw_times: np.ndarray,
     fs: float,
+    rf_center_freq: float,
     parent_freq: float,
     daughter_freq: float,
     approx_t: float,
@@ -97,8 +116,8 @@ def compute_precise_chain_decay(
     if len(raw_data) < 4 or len(raw_times) < 2:
         return approx_t, default_err
 
-    parent_env = extract_envelope(raw_data, parent_freq, envelope_bw, fs)
-    daughter_env = extract_envelope(raw_data, daughter_freq, envelope_bw, fs)
+    parent_env = extract_envelope(raw_data, parent_freq, envelope_bw, fs, rf_center_freq=rf_center_freq)
+    daughter_env = extract_envelope(raw_data, daughter_freq, envelope_bw, fs, rf_center_freq=rf_center_freq)
     diff_env = daughter_env - parent_env
 
     t_min_bound = float(raw_times[0]) + 0.01
@@ -106,8 +125,8 @@ def compute_precise_chain_decay(
     if t_min_bound >= t_max_bound:
         return approx_t, default_err
 
-    t_start = max(t_min_bound, approx_t - 0.1)
-    t_end = min(t_max_bound, approx_t + 0.1)
+    t_start = max(t_min_bound, approx_t - 0.3)
+    t_end = min(t_max_bound, approx_t + 0.3)
     if t_start > t_end:
         t_start, t_end = t_min_bound, t_max_bound
 
@@ -160,10 +179,29 @@ def compute_precise_chain_decay(
     return decay_time_raw, sigma_total
 
 
+def _refine_step_time_from_envelope(
+    t_sub: np.ndarray,
+    env_sub: np.ndarray,
+    approx_time: float,
+    is_falling: bool,
+    search_half_width: float = 0.5,
+) -> float:
+    """在 10 kHz 包络序列上用累积和极值精修初始阶跃时刻，防止粗估偏差导致 curve_fit 撞墙。"""
+    mask = (t_sub >= approx_time - search_half_width) & (t_sub <= approx_time + search_half_width)
+    if np.count_nonzero(mask) < 10:
+        return approx_time
+    t_win = t_sub[mask]
+    e_win = env_sub[mask]
+    csum = np.cumsum(e_win - np.mean(e_win))
+    idx = int(np.argmax(csum)) if is_falling else int(np.argmin(csum))
+    return float(t_win[idx])
+
+
 def compute_precise_single_decay(
     raw_data: np.ndarray,
     raw_times: np.ndarray,
     fs: float,
+    rf_center_freq: float,
     peak_freq: float,
     exist_state: int,
     approx_time: float,
@@ -178,7 +216,7 @@ def compute_precise_single_decay(
     env = (
         env_cached
         if (env_cached is not None and len(env_cached) == len(raw_data))
-        else extract_envelope(raw_data, peak_freq, envelope_bw, fs)
+        else extract_envelope(raw_data, peak_freq, envelope_bw, fs, rf_center_freq=rf_center_freq)
     )
     if len(env) == 0:
         return approx_time, default_err
@@ -189,7 +227,10 @@ def compute_precise_single_decay(
     if len(t_sub) < 5:
         t_sub, env_sub = raw_times, env
 
-    if exist_state == 1:
+    dt_sub = float(t_sub[1] - t_sub[0]) if len(t_sub) >= 2 else (1.0 / max(fs, 1.0))
+    is_falling = (exist_state == 1)
+
+    if is_falling:
         def step_func(t, A, B, t0, sigma_t):
             return 0.5 * A * (1.0 - erf((t - t0) / (np.sqrt(2.0) * sigma_t))) + B
     else:
@@ -198,29 +239,46 @@ def compute_precise_single_decay(
 
     t_min_axis = float(raw_times[0])
     t_max_axis = float(raw_times[-1])
-    clamped_approx = float(np.clip(approx_time, t_min_axis, t_max_axis))
+    total_span = max(t_max_axis - t_min_axis, 1e-4)
 
-    p0 = [max(float(np.ptp(env_sub)), 1e-6), float(np.min(env_sub)), clamped_approx, 0.005]
-    t0_min = max(t_min_axis, clamped_approx - 0.2)
-    t0_max = min(t_max_axis, clamped_approx + 0.2)
+    refined_approx = _refine_step_time_from_envelope(t_sub, env_sub, approx_time, is_falling, search_half_width=0.5)
+    clamped_approx = float(np.clip(refined_approx, t_min_axis, t_max_axis))
+
+    t0_min = max(t_min_axis, clamped_approx - 0.5)
+    t0_max = min(t_max_axis, clamped_approx + 0.5)
     if t0_min >= t0_max:
-        t0_min, t0_max = t_min_axis, max(t_min_axis + 1e-4, t_max_axis)
+        t0_min, t0_max = t_min_axis, t_max_axis
 
-    p0[2] = float(np.clip(p0[2], t0_min + 1e-6, t0_max - 1e-6))
+    sigma_min = max(0.5 * dt_sub, 1e-4)
+    sigma_init = max(2.0 * dt_sub, 0.003)
+    p0 = [
+        max(float(np.ptp(env_sub)), 1e-6),
+        float(np.min(env_sub)),
+        float(np.clip(clamped_approx, t0_min + 1e-6, t0_max - 1e-6)),
+        sigma_init,
+    ]
     bounds = (
-        [0.0, -np.inf, t0_min, 0.0001],
-        [np.inf, np.inf, t0_max, 0.05],
+        [0.0, -np.inf, t0_min, sigma_min],
+        [np.inf, np.inf, t0_max, 0.1],
     )
 
     try:
-        popt, pcov = curve_fit(step_func, t_sub, env_sub, p0=p0, bounds=bounds, maxfev=1000)
+        popt, pcov = curve_fit(step_func, t_sub, env_sub, p0=p0, bounds=bounds, maxfev=1500)
         t_event = float(popt[2])
         diag_cov = np.diag(pcov)
-        err_fit = float(np.sqrt(max(diag_cov[2], 0.0))) if np.isfinite(diag_cov[2]) else 0.0
+        err_fit = float(np.sqrt(max(diag_cov[2], 0.0))) if np.isfinite(diag_cov[2]) else float("inf")
+
+        # 健全性校验：若拟合误差发散或 t_event 死死卡在搜索边界，则回退到包络跳变粗估
+        hit_boundary = (abs(t_event - t0_min) < 1e-5 and t0_min > t_min_axis) or (
+            abs(t_event - t0_max) < 1e-5 and t0_max < t_max_axis
+        )
+        if not np.isfinite(err_fit) or err_fit > 0.25 * total_span or hit_boundary:
+            return clamped_approx, max(default_err, 5.0 * dt_sub)
+
         sigma_total = float(np.sqrt(err_fit ** 2 + default_err ** 2))
         return t_event, sigma_total
     except Exception:
-        return clamped_approx, default_err
+        return clamped_approx, max(default_err, 5.0 * dt_sub)
 
 
 def extract_peaks_log_detect(
@@ -237,7 +295,6 @@ def extract_peaks_log_detect(
     log_diff = np.asarray(p_log, dtype=np.float64)
     log_diff_smooth = gaussian_filter1d(log_diff, sigma=1.0)
 
-    # 稳健底噪估计：当重构谱中非零点数过少（仅有极窄孤立峰）时，回退到全谱残差估计底噪
     non_zero = log_diff[log_diff != 0.0]
     if len(non_zero) >= 50:
         ref_noise = non_zero
@@ -294,7 +351,6 @@ def extract_peaks_log_detect(
         max_wi = float(np.max(wi))
         n_eff = max(sum_w / max(max_wi, 1e-12), 1.1)
 
-        # 瀑布图时间方向累积和初筛存在状态
         l_jdx, r_jdx = np.searchsorted(f_arr, [mu - 6.0 * sigma, mu + 6.0 * sigma])
         l_jdx = max(0, int(l_jdx))
         r_jdx = min(n_pts, max(l_jdx + 1, int(r_jdx)))
@@ -349,10 +405,7 @@ def extract_peaks_log_detect(
 
 
 class PreprocessingCache:
-    """
-    线程安全的 LRU 缓存：复用同一 .data 文件的包头与触发索引，
-    并在处理完该序号后主动淘汰旧对象以控制内存占用。
-    """
+    """线程安全的 LRU 缓存：复用同一 .data 文件的包头、中心频率与触发索引。"""
 
     def __init__(self, data_dir: str, prefix: str, max_size: int = 3):
         self.data_dir = data_dir
@@ -371,7 +424,6 @@ class PreprocessingCache:
             if not os.path.exists(data_path):
                 return None, None
 
-            # verbose=False 避免大量元数据表格刷屏
             bud = Preprocessing(data_path, puyuan_new=True, abs_trigger=False, verbose=False)
             lock = threading.Lock()
             self._cache[seq_num] = (bud, lock)
@@ -415,16 +467,17 @@ class PreprocessingCache:
 def _load_injection_iq_segment(
     parsed: ParsedInjectionName,
     cache: PreprocessingCache,
-) -> Tuple[Optional[np.ndarray], float]:
-    """根据解析出的 .data 序号与触发点，提取完整单次注入的时域复信号 IQ 序列（支持跨单个或多个 .data）。"""
+) -> Tuple[Optional[np.ndarray], float, float]:
+    """提取单次注入的完整时域复信号 IQ 序列，返回 (raw_iq, sampling_rate_hz, rf_center_freq_hz)。"""
     bud_curr, lock_curr = cache.get(parsed.seq_curr)
     if bud_curr is None or lock_curr is None:
-        return None, 0.0
+        return None, 0.0, 0.0
 
     fs = float(bud_curr.sampling_rate)
+    rf_center_freq = float(getattr(bud_curr, "center_frequency", 0.0))
     total_triggers = len(bud_curr.trigger_timestamp)
     if fs <= 0 or total_triggers <= 0:
-        return None, 0.0
+        return None, 0.0, 0.0
 
     if parsed.is_cross_file or parsed.trigger_index is None:
         trig_idx = total_triggers - 1
@@ -432,7 +485,7 @@ def _load_injection_iq_segment(
         trig_idx = parsed.trigger_index
 
     if trig_idx < 0 or trig_idx >= total_triggers:
-        return None, 0.0
+        return None, 0.0, 0.0
 
     start_sample = max(0, int(bud_curr.trigger_timestamp[trig_idx] * bud_curr.data_len))
     if not parsed.is_cross_file and trig_idx < total_triggers - 1:
@@ -442,13 +495,12 @@ def _load_injection_iq_segment(
 
     slice_len = end_sample - start_sample
     if slice_len <= 0:
-        return None, 0.0
+        return None, 0.0, 0.0
 
     with lock_curr:
         _, raw_curr = bud_curr.load(size=slice_len, offset=start_sample, draw=False)
     segments = [np.asarray(raw_curr)]
 
-    # 跨文件拼接（兼容跨 2 个或更多 .data 文件的情况）
     if parsed.is_cross_file and parsed.seq_next is not None and parsed.seq_next > parsed.seq_curr:
         for mid_seq in range(parsed.seq_curr + 1, parsed.seq_next):
             bud_mid, lock_mid = cache.get(mid_seq)
@@ -471,8 +523,8 @@ def _load_injection_iq_segment(
 
     raw_iq = np.concatenate(segments) if len(segments) > 1 else segments[0]
     if len(raw_iq) < 4:
-        return None, 0.0
-    return raw_iq, fs
+        return None, 0.0, 0.0
+    return raw_iq, fs, rf_center_freq
 
 
 def analyze_injection_peaks(
@@ -485,9 +537,7 @@ def analyze_injection_peaks(
     cache: PreprocessingCache,
     cfg: DecayAnalyzerConfig = DecayAnalyzerConfig(),
 ) -> List[Dict]:
-    """
-    Step 3 主入口：结合重构谱与原始 .data 时域包络提取全部离子的 13 项物理参数。
-    """
+    """Step 3 主入口：结合重构谱与原始 .data 基带校准包络提取全部离子的 13 项物理参数。"""
     if len(times_arr) >= 2:
         spec_dt = float(times_arr[1] - times_arr[0])
         spec_duration = float(times_arr[-1] - times_arr[0])
@@ -496,7 +546,6 @@ def analyze_injection_peaks(
         spec_duration = 0.0
         p_time_interval = 1e-3
 
-    # 1. 重构谱 + 瀑布图初筛峰位与粗略存在状态
     peaks = extract_peaks_log_detect(
         f_arr=freqs,
         p_log=pure_signal_log,
@@ -508,8 +557,7 @@ def analyze_injection_peaks(
     if not peaks:
         return []
 
-    # 2. 按需加载对应 .data 原始 IQ 数据
-    raw_iq_data, fs = _load_injection_iq_segment(parsed, cache)
+    raw_iq_data, fs, rf_center_freq = _load_injection_iq_segment(parsed, cache)
     if raw_iq_data is None or fs <= 0:
         raise RuntimeError(f"无法从原始 .data 加载注入 {parsed.filename} 的 IQ 波形")
 
@@ -530,7 +578,6 @@ def analyze_injection_peaks(
         p["valid"] = 1
         p["is_stable"] = False
 
-    # 3. 频差敏感的子母核衰变链配对（保留 exist_state 1->2 与 2->3 二级链接口）
     pair_counter = 0
     node_t1_pairs: List[Tuple[int, int, float, int]] = []
     matched_children = set()
@@ -565,7 +612,6 @@ def analyze_injection_peaks(
                 node_t1_pairs.append((i, best_child_idx, t_parent_end, pair_counter))
                 matched_children.add(best_child_idx)
 
-    # 4. 求解配对子母核的精确衰变/产生时刻
     t1_exact_dict: Dict[int, Tuple[float, float]] = {}
     for idx_parent, idx_child, approx_t1, p_num in node_t1_pairs:
         p_parent = peaks[idx_parent]
@@ -577,6 +623,7 @@ def analyze_injection_peaks(
             raw_iq_data,
             raw_iq_times,
             fs,
+            rf_center_freq,
             p_parent["peak_pos"],
             p_child["peak_pos"],
             approx_t1,
@@ -585,7 +632,6 @@ def analyze_injection_peaks(
         t1_exact_dict[idx_parent] = (t1, err_t1)
         p_child["_exact_birth"] = (t1, err_t1)
 
-    # 5. 逐离子赋值存在时间、误差与稳定性标记
     for idx, p in enumerate(peaks):
         st = p["exist_state"]
 
@@ -603,6 +649,7 @@ def analyze_injection_peaks(
                     raw_iq_data,
                     raw_iq_times,
                     fs,
+                    rf_center_freq,
                     p["peak_pos"],
                     1,
                     app_t,
@@ -622,6 +669,7 @@ def analyze_injection_peaks(
                     raw_iq_data,
                     raw_iq_times,
                     fs,
+                    rf_center_freq,
                     p["peak_pos"],
                     3,
                     app_birth,
@@ -629,7 +677,9 @@ def analyze_injection_peaks(
                 )
 
             t_birth = float(np.clip(t_birth, 0.0, total_time))
-            env_sub = extract_envelope(raw_iq_data, p["peak_pos"], cfg.envelope_bw, fs)
+            env_sub = extract_envelope(
+                raw_iq_data, p["peak_pos"], cfg.envelope_bw, fs, rf_center_freq=rf_center_freq
+            )
             start_idx = int(np.clip(t_birth * fs, 0, max(0, len(env_sub) - 1)))
             has_decayed = is_decayed_in_window(env_sub, fs, start_idx)
 
@@ -639,6 +689,7 @@ def analyze_injection_peaks(
                     raw_iq_data,
                     raw_iq_times,
                     fs,
+                    rf_center_freq,
                     p["peak_pos"],
                     1,
                     app_death,

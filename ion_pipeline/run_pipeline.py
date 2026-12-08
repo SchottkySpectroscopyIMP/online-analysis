@@ -53,16 +53,17 @@ def discover_ready_groups(
     raw_expected_bytes: int,
     raw_stable_sec: float,
     seq_range: Optional[Tuple[int, int]] = None,
-) -> Tuple[Dict[int, List[ParsedInjectionName]], int]:
+) -> Tuple[Dict[int, List[ParsedInjectionName]], int, List[str]]:
     """
     扫描 NAS A 上的完整 .npz 文件，过滤已处理项并校验 .npz 与对应 .data 均已写完就绪，
-    最终按 seq_curr 分组返回。
+    返回 (按 seq_curr 分组的任务字典, 未就绪文件数, 未就绪原因样本列表)。
     """
     if not os.path.isdir(npz_dir):
-        return {}, 0
+        return {}, 0, [f"npz_input_dir 目录不存在: {npz_dir}"]
 
     groups: Dict[int, List[ParsedInjectionName]] = defaultdict(list)
     pending_not_ready = 0
+    not_ready_reasons: List[str] = []
 
     for fname in sorted(os.listdir(npz_dir)):
         parsed = parse_injection_filename(fname, prefix=prefix)
@@ -79,9 +80,11 @@ def discover_ready_groups(
         npz_path = os.path.join(npz_dir, parsed.filename)
         if not is_file_ready(npz_path, min_bytes=128, stable_sec=npz_stable_sec):
             pending_not_ready += 1
+            if len(not_ready_reasons) < 5:
+                not_ready_reasons.append(f"{parsed.filename}: .npz 文件过小或仍在写入")
             continue
 
-        raw_ok, _ = are_raw_data_files_ready(
+        raw_ok, reason = are_raw_data_files_ready(
             raw_data_dir=raw_data_dir,
             prefix=prefix,
             seq_curr=parsed.seq_curr,
@@ -91,11 +94,13 @@ def discover_ready_groups(
         )
         if not raw_ok:
             pending_not_ready += 1
+            if len(not_ready_reasons) < 5:
+                not_ready_reasons.append(f"{parsed.filename}: {reason} (目录: {raw_data_dir})")
             continue
 
         groups[parsed.seq_curr].append(parsed)
 
-    return groups, pending_not_ready
+    return groups, pending_not_ready, not_ready_reasons
 
 
 def main():
@@ -169,10 +174,11 @@ def main():
     print(f"Debug 输出: {'开启 -> ' + debug_cfg.debug_dir if debug_enabled else '关闭'}")
     print("=================================================================")
 
+    batch_retry_count = 0
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             while not stopper.stop_requested:
-                groups, pending_not_ready = discover_ready_groups(
+                groups, pending_not_ready, not_ready_reasons = discover_ready_groups(
                     npz_dir=paths_cfg["npz_input_dir"],
                     raw_data_dir=paths_cfg["raw_data_dir"],
                     prefix=paths_cfg["channel_prefix"],
@@ -185,15 +191,25 @@ def main():
 
                 if not groups:
                     if args.mode == "batch":
-                        if pending_not_ready > 0:
-                            print(f"[Info] 仍有 {pending_not_ready} 个文件未满足就绪条件，等待 3s 后复检...")
+                        if pending_not_ready > 0 and batch_retry_count < 2:
+                            batch_retry_count += 1
+                            print(f"[Info] 仍有 {pending_not_ready} 个文件未满足就绪条件，等待 3s 后复检 ({batch_retry_count}/2)...")
+                            for r in not_ready_reasons:
+                                print(f"       -> {r}")
                             time.sleep(3.0)
                             continue
-                        print("[Done] 离线批处理全部完成！")
+                        if pending_not_ready > 0:
+                            print(f"[Error] 仍有 {pending_not_ready} 个文件未满足就绪条件，已终止。原因示例:")
+                            for r in not_ready_reasons:
+                                print(f"       -> {r}")
+                        else:
+                            print("[Done] 离线批处理全部完成！")
                         break
                     else:
                         time.sleep(float(run_cfg.get("poll_interval_sec", 5.0)))
                         continue
+
+                batch_retry_count = 0 
 
                 sorted_seqs = sorted(groups.keys())
                 for idx, seq_num in enumerate(sorted_seqs, 1):
