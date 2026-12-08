@@ -13,14 +13,15 @@ ion_pipeline/
 |-- test_phase3.py				# testing step 2
 |-- core/
 |	|-- __init__.py
-|	|-- io_guard.py				# NAS A ready checking, .npz parsing, NAS B wirting CSV, status account
 |	|-- cnn_detector.py			# step 1: unique model defination + preprocessing + inference interface (training / inference)
 |	|-- baseline.py				# step 2a: accelerated BrPLS (downsampling in logarithmic domain + solving with banded matrices + interpolation)
 |	|-- reconstruct.py			# step 2b: FFT-Ricker multiscale spectrum reconstruction + coarse peak detection
 |	|-- decay_analyzer.py		# step 3: packaging preprocessing.py + IQ envelope extraction + decay chain pairwise fitting
+|	|-- io_guard.py				# NAS A ready checking, .npz parsing, NAS B wirting CSV, status account
 |	|-- pipeline_worker.py		# single-input end-to-end pipeline (step 1 -> 2 -> 3) and saving debug output to disk
 |-- external/
-	|-- preprocessing.py		# preprocessing of the .data raw IQ file
+|	|-- __init__.py
+|	|-- preprocessing.py		# preprocessing of the .data raw IQ file
 |-- weights/
 	|-- universal_ion_cnn.pth 	# CNN weights
 ```

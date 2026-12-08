@@ -1,0 +1,63 @@
+# ==============================================================================
+# 在线/离线单离子频谱分析流水线配置文件
+# ==============================================================================
+
+paths:
+  # NAS A：上游切注入程序生成的 *_spectrogram.npz 所在目录
+  npz_input_dir: "/mnt/nas_DAQRoom/analyzed_data/puyuan84_data/data/8226_TestModePY84_26-03-27_11-27-43/cutInjection"
+  # NAS A：DAQ 持续写入的原始 .data 文件所在目录
+  raw_data_dir: "/mnt/nas00/2025_209BiExp/nas82/raw_data/puyuan84_data/Data/8226_TestModePY84_26-03-27_11-27-43"
+  # 探测器与通道前缀（如 PY84ch1 或 PY82ch1）
+  channel_prefix: "PY84ch1"
+  # 训练好的通用 CNN 权重路径
+  cnn_model_path: "./weights/universal_ion_cnn.pth"
+
+  # NAS B：最终单注入 .csv 结果输出目录（每次有信号注入生成一个独立 .csv）
+  csv_output_dir: "/mnt/nas_results/8226_ion_csv"
+  # 状态账本路径（记录已处理/空注入状态，支持断点续传与统计，建议放 NAS B 或本地 SSD）
+  state_ledger_path: "/mnt/nas_results/8226_ion_csv/_pipeline_state.jsonl"
+
+step1_cnn:
+  # 放行阈值：0.35~0.40 可在几乎零漏检前提下过滤纯本底空注入
+  threshold: 0.35
+  device: "cpu"
+
+step2_reconstruct:
+  # BrPLS 平滑因子（已在 Phase 3 验证 1e8 最佳）
+  brpls_lam: 1.0e8
+  brpls_downsample: 16
+  # CWT 双门限滞后重构参数
+  cwt_k_high: 8.0
+  cwt_k_low: 1.8
+
+step3_decay:
+  # 对数域寻峰 SNR 门限
+  peak_snr_factor: 6.0
+  # 子母核配对频差界限 (Hz) 与时间窗 (s)
+  freq_delta_thresh: 8000.0
+  normal_time_window: 0.05
+  strict_time_window: 0.005
+  # IQ 包络解调带宽 (Hz)
+  envelope_bw: 1500.0
+  # 若某注入通过 CNN/CWT 但最终未拟合出有效峰，是否仍写出仅含表头的空 CSV
+  write_empty_csv: false
+
+runtime:
+  # 并发工作线程数：在线双 NAS 读写建议 2~4，避免抢占 DAQ 写入带宽
+  max_workers: 4
+  # 内存中最多缓存的 Preprocessing(.data) 实例数
+  data_cache_size: 3
+  # NAS A 文件就绪校验（防读到未写完的半成品）
+  npz_stable_sec: 2.5
+  raw_data_expected_bytes: 0      # 填固定字节数可严格校验 .data 大小；0 表示仅校验非空与 mtime 稳定
+  raw_data_stable_sec: 3.0
+  # 在线监听模式 (--mode watch) 轮询间隔 (秒)
+  poll_interval_sec: 5.0
+
+debug:
+  # 总开关：平时建议 false 减少 NAS 小文件；排查问题时改为 true
+  enabled: false
+  debug_dir: "./debug_artifacts"
+  save_avg_spec: true             # 单帧平均频谱
+  save_baseline: true             # BrPLS 本底谱
+  save_reconstruct: true          # 重构净信号谱
