@@ -77,9 +77,11 @@ if __name__ == "__main__":
 
 * Needed results from `human_recognition.py` for CNN. But not necessary to do this every time. Only if the current data differs significantly from the previous training set (for example, if the resonance peaks are significantly offset) is it necessary to repeat the process.
 * If there is at least one ion in the .data file, a corresponding .csv result will be generated.
+* Detailed showed in `ion_pipeline`
 
-```Python
-# how to do
+```Powershell
+> cd ion_pipeline
+> python run_pipeline.py --config.yaml --mode watch
 ```
 
 4. Tool for showing result
