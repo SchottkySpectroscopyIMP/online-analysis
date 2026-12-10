@@ -11,6 +11,7 @@ ion_pipeline/
 (test)
 |-- eval_cnn.py					# testing CNN model
 |-- test_phase3.py				# testing step 2
+|-- diagnose_decay.py			# testing step 3
 |-- core/
 |	|-- __init__.py
 |	|-- cnn_detector.py			# step 1: unique model defination + preprocessing + inference interface (training / inference)
@@ -53,7 +54,15 @@ python test_phase3.py \
 	--npz /path/to/injection_spectrogram.npz \
 	--lam 1e8
 ```
-3. step 1->2-3:
+3. step 3:
+```powershell
+python diagnose_decay.py \
+	--npz /path/to/injection_spectrogram.npz \
+	--data-dir /path/to/data-dir \
+	--span-khz 20 \
+	--output diag_injection.png
+```
+4. step 1->2-3:
 ```powershell
 # test the first 3 .data files & debug
 python run_pipeline.py \ 
