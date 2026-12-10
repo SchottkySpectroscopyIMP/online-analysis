@@ -1,21 +1,42 @@
 #!/usr/bin/env python3
 # -*- coding:utf-8 -*-
 
-import sys, ast, os, platform
+import sys, ast, os, platform, re
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QStatusBar, 
                             QPushButton, QMessageBox, QDoubleSpinBox, QLineEdit, QFileDialog,
-                             QHBoxLayout, QSpinBox, QLabel, QGroupBox, QGridLayout, QCompleter, QRadioButton)
+                             QHBoxLayout, QSpinBox, QLabel, QGroupBox, QGridLayout, QCompleter, 
+                             QRadioButton, QTextEdit, QCheckBox)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QObject, QStringListModel
 from PyQt5.QtGui import QFont
 from sklearn.mixture import GaussianMixture
 from scipy.spatial.distance import cdist
 from scipy.optimize import curve_fit
+import warnings
+
+# 过滤 loky/joblib 关于物理核心数检测的 UserWarning 警告
+warnings.filterwarnings('ignore', category=UserWarning, module='joblib')
+warnings.filterwarnings('ignore', message='.*Could not find the number of physical cores.*')
+
+# 内置常用元素周期表 (Element -> Z)
+ELEMENT_Z_TABLE = {
+    'H': 1, 'He': 2, 'Li': 3, 'Be': 4, 'B': 5, 'C': 6, 'N': 7, 'O': 8, 'F': 9, 'Ne': 10,
+    'Na': 11, 'Mg': 12, 'Al': 13, 'Si': 14, 'P': 15, 'S': 16, 'Cl': 17, 'Ar': 18, 'K': 19, 'Ca': 20,
+    'Sc': 21, 'Ti': 22, 'V': 23, 'Cr': 24, 'Mn': 25, 'Fe': 26, 'Co': 27, 'Ni': 28, 'Cu': 29, 'Zn': 30,
+    'Ga': 31, 'Ge': 32, 'As': 33, 'Se': 34, 'Br': 35, 'Kr': 36, 'Rb': 37, 'Sr': 38, 'Y': 39, 'Zr': 40,
+    'Nb': 41, 'Mo': 42, 'Tc': 43, 'Ru': 44, 'Rh': 45, 'Pd': 46, 'Ag': 47, 'Cd': 48, 'In': 49, 'Sn': 50,
+    'Sb': 51, 'Te': 52, 'I': 53, 'Xe': 54, 'Cs': 55, 'Ba': 56, 'La': 57, 'Ce': 58, 'Pr': 59, 'Nd': 60,
+    'Pm': 61, 'Sm': 62, 'Eu': 63, 'Gd': 64, 'Tb': 65, 'Dy': 66, 'Ho': 67, 'Er': 68, 'Tm': 69, 'Yb': 70,
+    'Lu': 71, 'Hf': 72, 'Ta': 73, 'W': 74, 'Re': 75, 'Os': 76, 'Ir': 77, 'Pt': 78, 'Au': 79, 'Hg': 80,
+    'Tl': 81, 'Pb': 82, 'Bi': 83, 'Po': 84, 'At': 85, 'Rn': 86, 'Fr': 87, 'Ra': 88, 'Ac': 89, 'Th': 90,
+    'Pa': 91, 'U': 92, 'Np': 93, 'Pu': 94, 'Am': 95, 'Cm': 96, 'Bk': 97, 'Cf': 98, 'Es': 99, 'Fm': 100,
+    'Md': 101, 'No': 102, 'Lr': 103, 'Rf': 104, 'Db': 105, 'Sg': 106, 'Bh': 107, 'Hs': 108, 'Mt': 109,
+    'Ds': 110, 'Rg': 111, 'Cn': 112, 'Nh': 113, 'Fl': 114, 'Mc': 115, 'Lv': 116, 'Ts': 117, 'Og': 118
+}
 
 class Worker(QObject):
-    # 定义一个信号用来将计算结果传回主线程
     result_ready = pyqtSignal(object, object)
 
     def __init__(self, df_copy, spin_vals, list_vals):
@@ -33,18 +54,25 @@ class Worker(QObject):
         subset = self.df.loc[mask, ['peak_pos', 'height_ion']]
         filtered_data = subset.values
 
+        # 1. 区域内没有数据点，直接返回原值
         if len(filtered_data) == 0:
             self.result_ready.emit(self.df['ion'].values, self.df['harmonic'].values)
             return
 
-        # 准备初始值
+        # 2. 【核心优化】：若只传入了 1 种离子，直接将框选范围内的所有点强行赋值为此离子，不运行 GMM
+        if len(x_init_list) == 1:
+            self.df.loc[mask, 'ion'] = labels_name[0]
+            self.df.loc[mask, 'harmonic'] = labels_harmonic[0]
+            self.result_ready.emit(self.df['ion'].values, self.df['harmonic'].values)
+            return
+
+        # 3. 正常运行多离子 GMM 拟合
         y_init = np.mean(filtered_data[:,1])
         inital_means = np.array([[x, y_init] for x in x_init_list])
 
         gmm = GaussianMixture(n_components=len(x_init_list), means_init=inital_means, random_state=42)
         gmm.fit(filtered_data)
 
-        # 寻找与每个拟合中心最近的初始 x 索引，计算拟合中心与初始中心之间的映射关系
         fitted_means_x = gmm.means_[:,0]
         mapping_labels, mapping_harmonics = {}, {}
         for i in range(gmm.n_components):
@@ -59,7 +87,6 @@ class Worker(QObject):
         self.result_ready.emit(self.df['ion'].values, self.df['harmonic'].values)
 
 
-# 双 X 轴 sigma f/f 绘图与拟合控制窗口（精简为单一散点呈现）
 class SigmaPlotWindow(QMainWindow):
     def __init__(self, summary_df):
         super().__init__()
@@ -68,22 +95,18 @@ class SigmaPlotWindow(QMainWindow):
         self.summary_df = summary_df
         self.apply_global_font()
 
-        # 状态栏
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.coord_label = QLabel("m/q: 0.0000, γ: 0.0000, σf/f: 0.000000")
         self.status_bar.addPermanentWidget(self.coord_label)
 
-        # 布局构建
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
 
-        # 左侧：绘图控件
         self.plot_widget = pg.PlotWidget()
         main_layout.addWidget(self.plot_widget, stretch=4)
 
-        # 右侧：拟合控制面板
         fit_group = QGroupBox("Fitting Control")
         fit_layout = QGridLayout()
 
@@ -110,8 +133,6 @@ class SigmaPlotWindow(QMainWindow):
         main_layout.addWidget(fit_group, stretch=1)
 
         self.btn_fit.clicked.connect(self.run_fitting)
-
-        # 初始化图表
         self.init_plot()
 
     def apply_global_font(self):
@@ -137,7 +158,6 @@ class SigmaPlotWindow(QMainWindow):
         self.p_main.setLabel('bottom', 'm/q')
         self.p_main.setLabel('left', 'σf / f')
 
-        # 提取数据真实极值范围，用于建立 m/q 与 gamma 的物理映射
         self.mq_min = self.summary_df['m/q'].min()
         self.mq_max = self.summary_df['m/q'].max()
         self.gamma_min = self.summary_df['gamma'].min()
@@ -148,7 +168,6 @@ class SigmaPlotWindow(QMainWindow):
         if self.gamma_max == self.gamma_min:
             self.gamma_max += 1.0
 
-        # 创建顶部 ViewBox 与顶部 X 轴 (gamma)
         self.vb_top = pg.ViewBox()
         self.p_main.scene().addItem(self.vb_top)
         self.axis_top = pg.AxisItem('top')
@@ -157,11 +176,9 @@ class SigmaPlotWindow(QMainWindow):
         self.axis_top.linkToView(self.vb_top)
         self.vb_top.setYLink(self.p_main.vb)
 
-        # 保持几何区域对齐
         def update_views():
             self.vb_top.setGeometry(self.p_main.vb.sceneBoundingRect())
 
-        # 根据主 ViewBox (m/q) 的范围变化，实时映射顶部 ViewBox (gamma) 的真实范围
         def update_top_x_range():
             x0, x1 = self.p_main.vb.viewRange()[0]
             g0 = self.mq_to_gamma(x0)
@@ -170,19 +187,14 @@ class SigmaPlotWindow(QMainWindow):
 
         self.p_main.vb.sigResized.connect(update_views)
         self.p_main.vb.sigXRangeChanged.connect(update_top_x_range)
-
-        # 鼠标移动显示坐标
         self.p_main.scene().sigMouseMoved.connect(self.on_mouse_moved)
 
-        # 绘制散点数据
         self.plot_data()
 
     def mq_to_gamma(self, mq):
-        """m/q 到 gamma 的线性换算函数"""
         return self.gamma_min + (mq - self.mq_min) * (self.gamma_max - self.gamma_min) / (self.mq_max - self.mq_min)
 
     def gamma_to_mq(self, gamma):
-        """gamma 到 m/q 的线性换算函数"""
         return self.mq_min + (gamma - self.gamma_min) * (self.mq_max - self.mq_min) / (self.gamma_max - self.gamma_min)
 
     def plot_data(self):
@@ -193,7 +205,6 @@ class SigmaPlotWindow(QMainWindow):
         y_vals = self.summary_df['rel_sigma'].values
         ions = self.summary_df['ion'].values
 
-        # 仅在主视图 p_main 上绘制一套散点及标签（上轴 gamma 仅作为坐标标尺）
         scatter_bottom = pg.ScatterPlotItem(
             x=mq_vals, y=y_vals, size=12, symbol='o', 
             brush=pg.mkBrush('cyan'), pen=pg.mkPen('w', width=1)
@@ -205,7 +216,6 @@ class SigmaPlotWindow(QMainWindow):
             text_item.setPos(x, y)
             self.p_main.addItem(text_item)
 
-        # 设置主视口的范围，触发自动映射更新顶部 view
         dmq = self.mq_max - self.mq_min
         self.p_main.setXRange(self.mq_min - 0.1 * dmq, self.mq_max + 0.1 * dmq)
 
@@ -230,23 +240,18 @@ class SigmaPlotWindow(QMainWindow):
             x_data = self.summary_df['gamma'].values
             y_data = self.summary_df['rel_sigma'].values
 
-            # 拟合公式: y = |1/x^2 - 1/γt^2| * ΔΒρ/Βρ * 0.01 + const
             def fit_func(x, g_t, d_brp, const):
                 return np.abs(1.0 / (x**2) - 1.0 / (g_t**2)) * d_brp * 0.01 + const
 
             popt, _ = curve_fit(fit_func, x_data, y_data, p0=[init_gammat, init_dbrp, 0.0], maxfev=5000)
-            
             fit_g_t, fit_d_brp, fit_const = popt[0], popt[1], popt[2]
 
-            # 覆盖写入输入框
             self.spin_gammat.setValue(float(fit_g_t))
             self.spin_dbrp.setValue(float(fit_d_brp))
 
-            # 清理旧的拟合曲线
             if hasattr(self, 'fit_curve') and self.fit_curve in self.p_main.items:
                 self.p_main.removeItem(self.fit_curve)
 
-            # 在主图 p_main 上绘制拟合曲线（将 gamma 坐标转换为 m/q 绘制，确保对齐）
             gamma_min, gamma_max = x_data.min(), x_data.max()
             gamma_fit = np.linspace(gamma_min, gamma_max, 50)
             y_fit = fit_func(gamma_fit, fit_g_t, fit_d_brp, fit_const)
@@ -270,9 +275,14 @@ class FastLargeDataPlotter(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Large Scale Data Visualization")
-        self.resize(1400, 900)
+        self.resize(1400, 950)
         self.roi = None
         self.sigma_win = None
+        self.label_items = []  
+        self.ref_lines_and_texts = [] 
+        self.files_loaded = False
+        self.spec_freq = None
+        self.spec_psd = None
         self.apply_global_font()
         
         self.init_ui()
@@ -302,54 +312,167 @@ class FastLargeDataPlotter(QMainWindow):
         self.win = pg.GraphicsLayoutWidget()
         layout.addWidget(self.win, 0, 0, 3, 1)
 
-        # 1. 主视觉图
+        # Row 0: 主散点图 + 右侧 Y 直方图
         self.p_main = self.win.addPlot(row=0, col=0)
         self.p_main.showGrid(x=True, y=True, alpha=0.3)
         self.p_main.setLabel('left', 'Height Ion')
         
-        # 2. 右侧 Y 直方图
         self.p_hist_y = self.win.addPlot(row=0, col=1)
         self.p_hist_y.setFixedWidth(150)
         self.p_hist_y.setYLink(self.p_main)
         self.p_hist_y.getAxis('left').setStyle(showValues=False)
 
-        # 3. 下方 X 直方图
+        # Row 1: X 轴直方图 (sharex)
         self.p_hist_x = self.win.addPlot(row=1, col=0)
-        self.p_hist_x.setFixedHeight(150)
+        self.p_hist_x.setFixedHeight(140)
         self.p_hist_x.setXLink(self.p_main)
+        self.p_hist_x.setLabel('left', 'Count')
 
-        # 4. 右上角文件控制区域
+        # Row 2: 最下方新增 Spec 频谱图 (sharex)
+        self.p_spec = self.win.addPlot(row=2, col=0)
+        self.p_spec.setFixedHeight(150)
+        self.p_spec.setXLink(self.p_main)
+        self.p_spec.showGrid(x=True, y=True, alpha=0.3)
+        self.p_spec.setLabel('bottom', 'Frequency', units='Hz')
+        self.p_spec.setLabel('left', 'PSD (log10)')
+        self.curve_spec = self.p_spec.plot(pen=pg.mkPen('#00BFFF', width=1))
+        self.curve_spec.setDownsampling(ds=True, auto=True, method='peak')
+        self.curve_spec.setClipToView(True)
+
+        # 右侧控制面板: Data file Control
         file_group = QGroupBox("Data file Control")
         file_layout = QGridLayout()
+        file_layout.setVerticalSpacing(4)
+
         self.btn_dataFile = QPushButton('Data file')
         file_layout.addWidget(self.btn_dataFile, 0, 0)
         self.linedit_dataFile = QLineEdit()
         self.linedit_dataFile.setReadOnly(True)
         self.linedit_dataFile.setPlaceholderText("Please select .csv file ...")
         file_layout.addWidget(self.linedit_dataFile, 0, 1)
+
         self.btn_refFile = QPushButton('Ref. file')
         file_layout.addWidget(self.btn_refFile, 1, 0)
         self.linedit_refFile = QLineEdit()
         self.linedit_refFile.setReadOnly(True)
         self.linedit_refFile.setPlaceholderText("Please select .csv File ...")
         file_layout.addWidget(self.linedit_refFile, 1, 1)
+
+        # 新增：Spec file (.npz) 及 Log scale 勾选框
+        self.btn_specFile = QPushButton('Spec file')
+        file_layout.addWidget(self.btn_specFile, 2, 0)
+        spec_row_layout = QHBoxLayout()
+        spec_row_layout.setContentsMargins(0, 0, 0, 0)
+        self.linedit_specFile = QLineEdit()
+        self.linedit_specFile.setReadOnly(True)
+        self.linedit_specFile.setPlaceholderText("Optional .npz file ...")
+        self.cb_spec_log = QCheckBox("Log scale")
+        self.cb_spec_log.setChecked(True)
+        spec_row_layout.addWidget(self.linedit_specFile)
+        spec_row_layout.addWidget(self.cb_spec_log)
+        file_layout.addLayout(spec_row_layout, 2, 1)
+
         self.btn_fileLoad = QPushButton('Load files')
-        file_layout.addWidget(self.btn_fileLoad, 2, 1)
-        file_layout.addWidget(QLabel('More ref.:'), 3, 0)
+        file_layout.addWidget(self.btn_fileLoad, 3, 1)
+
+        file_layout.addWidget(QLabel('More ref.:'), 4, 0)
         self.linedit_refIons = QLineEdit()
-        file_layout.addWidget(self.linedit_refIons, 3, 1)
-        file_layout.addWidget(QLabel("{'195Os75(1)+':[308000756.01, 204, 324.786], ...}"), 4, 1)
+        self.linedit_refIons.setPlaceholderText("{'195Os75(1)+': [308000756.01, 204, 324.786], ...}")
+        file_layout.addWidget(self.linedit_refIons, 4, 1)
+
         self.btn_addRef = QPushButton('Add ref.')
-        file_layout.addWidget(self.btn_addRef, 5,1)
+        file_layout.addWidget(self.btn_addRef, 5, 1)
+
+        file_layout.addWidget(QLabel('Ion:'), 6, 0)
+        self.linedit_search_ref_ion = QLineEdit()
+        self.linedit_search_ref_ion.setPlaceholderText("e.g. 206Tl79(0)+")
+        self.ref_ion_completer = QCompleter(self)
+        self.ref_ion_completer.setFilterMode(Qt.MatchContains)
+        self.ref_ion_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.linedit_search_ref_ion.setCompleter(self.ref_ion_completer)
+        file_layout.addWidget(self.linedit_search_ref_ion, 6, 1)
+
+        self.btn_search_ref_ion = QPushButton('Search ion')
+        file_layout.addWidget(self.btn_search_ref_ion, 7, 1)
+
+        # 需求1：高度从 75 增加至 100，确保至少完整显示 3 行以上内容
+        self.textedit_ref_info = QTextEdit()
+        self.textedit_ref_info.setReadOnly(True)
+        self.textedit_ref_info.setLineWrapMode(QTextEdit.NoWrap)
+        self.textedit_ref_info.setFixedHeight(100)
+        file_layout.addWidget(self.textedit_ref_info, 8, 0, 1, 2)
+
+        self.p_hist_q = pg.PlotWidget()
+        self.p_hist_q.setFixedHeight(100)
+        self.p_hist_q.showGrid(x=True, y=True, alpha=0.3)
+        self.p_hist_q.setLabel('bottom', 'Q')
+        self.p_hist_q.setLabel('left', 'Count')
+        file_layout.addWidget(self.p_hist_q, 9, 0, 1, 2)
+
+        self.line_q_min = pg.InfiniteLine(angle=90, movable=True, pen=pg.mkPen('r', width=2))
+        self.line_q_max = pg.InfiniteLine(angle=90, movable=True, pen=pg.mkPen('r', width=2))
+        self.p_hist_q.addItem(self.line_q_min)
+        self.p_hist_q.addItem(self.line_q_max)
+
+        q_control_layout = QHBoxLayout()
+        q_control_layout.setContentsMargins(0, 0, 0, 0)
+        self.radio_q_filter = QRadioButton("Enable Q Filter")
+        self.radio_q_filter.setChecked(True)
+
+        self.spin_q_min = QSpinBox()
+        self.spin_q_min.setRange(0, 200)
+        self.spin_q_max = QSpinBox()
+        self.spin_q_max.setRange(0, 200)
+
+        q_control_layout.addWidget(self.radio_q_filter)
+        q_control_layout.addWidget(QLabel("Q min:"))
+        q_control_layout.addWidget(self.spin_q_min)
+        q_control_layout.addWidget(QLabel("Q max:"))
+        q_control_layout.addWidget(self.spin_q_max)
+
+        file_layout.addLayout(q_control_layout, 10, 0, 1, 2)
+
+        # --- 新增第 11 行：Exist Time ColorBar 范围控制 ---
+        t_control_layout = QHBoxLayout()
+        t_control_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.spin_t_min = QDoubleSpinBox()
+        self.spin_t_min.setRange(-1e6, 1e6)
+        self.spin_t_min.setDecimals(3)
+        self.spin_t_min.setSingleStep(0.1)
+
+        self.spin_t_max = QDoubleSpinBox()
+        self.spin_t_max.setRange(-1e6, 1e6)
+        self.spin_t_max.setDecimals(3)
+        self.spin_t_max.setSingleStep(0.1)
+
+        t_control_layout.addWidget(QLabel("Exist Time min:"))
+        t_control_layout.addWidget(self.spin_t_min)
+        t_control_layout.addWidget(QLabel("max:"))
+        t_control_layout.addWidget(self.spin_t_max)
+
+        file_layout.addLayout(t_control_layout, 11, 0, 1, 2)
+
         file_group.setLayout(file_layout)
         layout.addWidget(file_group, 0, 1)
 
         self.btn_dataFile.clicked.connect(self.select_dataFile)
         self.btn_refFile.clicked.connect(self.select_refFlie)
+        self.btn_specFile.clicked.connect(self.select_specFile)
+        self.cb_spec_log.toggled.connect(self.update_spec_plot)
         self.btn_fileLoad.clicked.connect(self.load_data)
         self.btn_addRef.clicked.connect(self.add_refIons)
+        self.btn_search_ref_ion.clicked.connect(self.search_ref_ion_info)
 
-        # 5. 右中部直方图控制区域
+        self.line_q_min.sigPositionChanged.connect(self.on_q_line_min_dragged)
+        self.line_q_max.sigPositionChanged.connect(self.on_q_line_max_dragged)
+        self.spin_q_min.valueChanged.connect(self.on_q_spin_min_changed)
+        self.spin_q_max.valueChanged.connect(self.on_q_spin_max_changed)
+        self.radio_q_filter.toggled.connect(self.on_q_filter_toggled)
+
+        self.spin_t_min.valueChanged.connect(self.on_t_spin_changed)
+        self.spin_t_max.valueChanged.connect(self.on_t_spin_changed)
+
         control_group = QGroupBox("Bins Control")
         control_layout = QGridLayout()
         control_layout.addWidget(QLabel("X Bins:"), 0, 0)
@@ -365,14 +488,11 @@ class FastLargeDataPlotter(QMainWindow):
 
         self.spin_x_bins.valueChanged.connect(self.update_histograms)
         self.spin_y_bins.valueChanged.connect(self.update_histograms)
-        # 核心：监听范围变化
         self.p_main.sigRangeChanged.connect(self.update_histograms)
 
-        # 6. 右下角GMM控制区域
         gmmcontrol_group = QGroupBox("GMM Control")
         gmmcontrol_layout = QGridLayout()
 
-        # 单选 ROI 框选按钮
         self.radio_select_roi = QRadioButton('Select Region (ROI)')
         gmmcontrol_layout.addWidget(self.radio_select_roi, 0, 0, 1, 2)
 
@@ -393,7 +513,6 @@ class FastLargeDataPlotter(QMainWindow):
         self.spin_y1.setRange(-100, 100000); self.spin_y1.setValue(10); self.spin_y1.setDecimals(3); self.spin_y1.setSingleStep(0.1)
         gmmcontrol_layout.addWidget(self.spin_y1, 4, 1)
 
-        # Append Ion 按钮与搜索框
         self.btn_append_ion = QPushButton('Append Ion')
         gmmcontrol_layout.addWidget(self.btn_append_ion, 5, 0)
 
@@ -436,10 +555,9 @@ class FastLargeDataPlotter(QMainWindow):
         self.btn_csvFolder.clicked.connect(self.select_folder)
         self.btn_csvSave.clicked.connect(self.save_csv)
 
-        layout.setColumnStretch(0,4)
-        layout.setColumnStretch(1,1)
+        layout.setColumnStretch(0, 4)
+        layout.setColumnStretch(1, 1)
 
-        # 6. 状态栏
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.coord_label = QLabel("Freq: 0.00, Height: 0.0000")
@@ -455,6 +573,22 @@ class FastLargeDataPlotter(QMainWindow):
         if file_path:
             self.linedit_refFile.setText(file_path)
 
+    def select_specFile(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Select .npz spec file", './', "NPZ Files (*.npz);;All Files (*)")
+        if file_path:
+            self.linedit_specFile.setText(file_path)
+
+    def update_spec_plot(self):
+        if self.spec_freq is None or self.spec_psd is None:
+            return
+        if self.cb_spec_log.isChecked():
+            y_val = np.log10(np.clip(self.spec_psd, 1e-16, None))
+            self.p_spec.setLabel('left', 'PSD (log10)')
+        else:
+            y_val = self.spec_psd
+            self.p_spec.setLabel('left', 'PSD')
+        self.curve_spec.setData(self.spec_freq, y_val)
+
     def load_data(self):
         self.btn_fileLoad.setEnabled(False)
         self.btn_fileLoad.setText('Loading files ...')
@@ -463,7 +597,6 @@ class FastLargeDataPlotter(QMainWindow):
             self.df_data = pd.read_csv(self.linedit_dataFile.text())
             self.df_ref = pd.read_csv(self.linedit_refFile.text())
             
-            # [检查与补全]: 确保关键列存在
             for col in ['ion', 'harmonic', 'm/q', 'gamma']:
                 if col not in self.df_data.columns:
                     if col == 'ion':
@@ -471,10 +604,8 @@ class FastLargeDataPlotter(QMainWindow):
                     else:
                         self.df_data[col] = np.nan
             
-            # 保证 ion 格式统一
             self.df_data['ion'] = self.df_data['ion'].fillna('').astype(str)
             
-            # [数据联动与修复]: 导入的 df_data 中若含有 ion，但缺少 harmonic/m/q/gamma，自动基于 df_ref 补齐
             if hasattr(self, 'df_ref') and self.df_ref is not None and not self.df_ref.empty:
                 for ref_col in ['harmonic', 'm/q', 'gamma']:
                     if ref_col in self.df_ref.columns:
@@ -482,27 +613,33 @@ class FastLargeDataPlotter(QMainWindow):
                         mapped_series = self.df_data['ion'].map(ref_map)
                         self.df_data[ref_col] = self.df_data[ref_col].combine_first(mapped_series)
             
-            # 修正：在 columns 上使用 .str.replace
             self.df_ref.columns = self.df_ref.columns.str.replace(r"\s*\(.*?\)", "", regex=True)
-            self.label_items = [] 
-            self.current_ion_brushes = None  # 重置填充色缓存
+            self.current_ion_brushes = None
 
-            # 更新补全提示列表
-            if 'ion' in self.df_ref.columns and 'harmonic' in self.df_ref.columns:
-                ref_items = []
-                for _, row in self.df_ref.dropna(subset=['ion', 'harmonic']).iterrows():
-                    ref_items.append(f"{row['ion']}, {int(row['harmonic'])}")
-                self.ion_completer.setModel(QStringListModel(ref_items, self))
+            # 加载可选的 Spec file (.npz)
+            spec_path = self.linedit_specFile.text().strip()
+            if spec_path:
+                with np.load(spec_path) as spec_data:
+                    self.spec_freq = np.asarray(spec_data['frequencies'])
+                    self.spec_psd = np.asarray(spec_data['psd'])
+                self.update_spec_plot()
+            else:
+                self.spec_freq = None
+                self.spec_psd = None
+                self.curve_spec.setData([], [])
 
+            self.refresh_completers()
             self.plot_reference_lines()
+            self.plot_q_histogram()
+
             self.plot_data()
             self.update_histograms()
 
-            # [二次导入识别]: 若数据中包含已被分类标记的 ion，自动触发色彩渲染和定位打标
             if (self.df_data['ion'] != '').any():
                 self.update_ion_visualization()
 
             self.linedit_filename.setText(self.data_name)
+            self.files_loaded = True
         except Exception as e:
             QMessageBox.critical(
                 self,
@@ -512,60 +649,418 @@ class FastLargeDataPlotter(QMainWindow):
             )
             self.btn_fileLoad.setEnabled(True)
             self.btn_fileLoad.setText('Load files')
+            self.files_loaded = False
             return
         self.btn_fileLoad.setEnabled(True)
         self.btn_fileLoad.setText('Load files')
 
-    # [修复核心]: 使用 peak_pos 取替代之前的 peak_loc 进行定位打标
-    def update_ion_visualization(self):
-        real_unique_ions = [ion for ion in self.df_data['ion'].unique() if str(ion).strip() != '']
-        num_colors = len(real_unique_ions)
+    def refresh_completers(self):
+        if not hasattr(self, 'df_ref') or self.df_ref is None or self.df_ref.empty:
+            return
+
+        if 'ion' in self.df_ref.columns and 'harmonic' in self.df_ref.columns:
+            ref_items = []
+            for _, row in self.df_ref.dropna(subset=['ion', 'harmonic']).iterrows():
+                ref_items.append(f"{row['ion']}, {int(row['harmonic'])}")
+            self.ion_completer.setModel(QStringListModel(ref_items, self))
+
+        if 'ion' in self.df_ref.columns:
+            unique_ions = sorted(list(self.df_ref['ion'].dropna().astype(str).unique()))
+            self.ref_ion_completer.setModel(QStringListModel(unique_ions, self))
+
+    def add_refIons(self):
+        if not getattr(self, 'files_loaded', False) or self.df_ref is None or self.df_data is None:
+            QMessageBox.warning(self, "Warning", "Please load files first before adding reference ions!")
+            return
+
+        self.btn_addRef.setEnabled(False)
+        self.btn_addRef.setText('Adding ions ...')
+
+        try:
+            input_text = self.linedit_refIons.text().strip()
+            if not input_text:
+                QMessageBox.warning(self, "Warning", "Please input reference ions dict!")
+                self.btn_addRef.setEnabled(True); self.btn_addRef.setText('Add ref.')
+                return
+
+            list_vals = ast.literal_eval(input_text)
+            if not isinstance(list_vals, dict):
+                raise ValueError("Input format must be a python dict.")
+
+            data_f_min = self.df_data['peak_pos'].min()
+            data_f_max = self.df_data['peak_pos'].max()
+
+            q_col = next((c for c in ['Q', 'q'] if c in self.df_ref.columns), 'Q')
+
+            new_rows = []
+            replaced_ions = []
+            added_ions = []
+
+            for ion_str, ion_info in list_vals.items():
+                if (self.df_ref['ion'].astype(str) == ion_str).any():
+                    replaced_ions.append(ion_str)
+                    self.df_ref = self.df_ref[self.df_ref['ion'].astype(str) != ion_str]
+                else:
+                    added_ions.append(ion_str)
+
+                f_hz = float(ion_info[0])
+                h_in = int(ion_info[1])
+                sig_hz = float(ion_info[2])
+
+                match = re.match(r"^(\d+)([A-Za-z]+)(\d+)", ion_str)
+                if not match:
+                    QMessageBox.critical(self, "Ion Format Error", f"Cannot parse ion pattern '{ion_str}'!\nExpected format like '195Os75(1)+'.")
+                    self.btn_addRef.setEnabled(True); self.btn_addRef.setText('Add ref.')
+                    return
+
+                a_val = int(match.group(1))
+                element_symbol = match.group(2)
+                q_val = int(match.group(3))
+
+                if element_symbol not in ELEMENT_Z_TABLE:
+                    QMessageBox.critical(self, "Element Error", f"Unknown element symbol '{element_symbol}' in ion '{ion_str}'!\nOperation cancelled.")
+                    self.btn_addRef.setEnabled(True); self.btn_addRef.setText('Add ref.')
+                    return
+
+                z_val = ELEMENT_Z_TABLE[element_symbol]
+                n_val = a_val - z_val
+
+                diff = z_val - q_val
+                type_map = {0: 'bare', 1: 'H-like', 2: 'He-like', 3: 'Li-like', 4: 'Be-like', 5: 'B-like'}
+                type_str = type_map.get(diff, '')
+
+                rev_freq_mhz = f_hz / (h_in * 1e6)
+
+                min_h = int(np.ceil(data_f_min / (rev_freq_mhz * 1e6)))
+                max_h = int(np.floor(data_f_max / (rev_freq_mhz * 1e6)))
+                valid_harmonics = range(min_h, max_h + 1) if min_h <= max_h else [h_in]
+
+                for h in valid_harmonics:
+                    p_loc_khz = (h * rev_freq_mhz * 1e6) / 1000.0
+                    p_sig_khz = (sig_hz * (h / h_in)) / 1000.0
+
+                    row_dict = {
+                        'ion': ion_str,
+                        'element': element_symbol,
+                        q_col: q_val,
+                        'N': n_val,
+                        'Z': z_val,
+                        'peak_loc': p_loc_khz,
+                        'peak_sig': p_sig_khz,
+                        'harmonic': h,
+                        'rev_freq': rev_freq_mhz,
+                        'half_life': np.nan,
+                        'yield': np.nan,
+                        'type': type_str,
+                        'weight': np.nan,
+                        'peak_max': np.nan,
+                        'source': 'new',
+                        'm/q': a_val / q_val if q_val != 0 else np.nan
+                    }
+                    new_rows.append(row_dict)
+
+            df_new = pd.DataFrame(new_rows)
+            self.df_ref = pd.concat([self.df_ref, df_new], ignore_index=True)
+
+            self.refresh_completers()
+            self.plot_reference_lines()
+            self.plot_q_histogram()
+
+            msg = "Successfully processed reference ions!\n"
+            if replaced_ions:
+                msg += f"\n• Replaced existing ion(s):\n  {', '.join(replaced_ions)}"
+            if added_ions:
+                msg += f"\n• Added new ion(s):\n  {', '.join(added_ions)}"
+
+            QMessageBox.information(self, "Success", msg)
+            self.linedit_refIons.clear()
+
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                "Input format error",
+                f"Failed to add ref ions!\n\nError: {e}\n\nPlease check format example:\n{{'195Os75(1)+':[308000756.01, 204, 324.786]}}",
+                QMessageBox.Ok
+            )
+        finally:
+            self.btn_addRef.setEnabled(True)
+            self.btn_addRef.setText('Add ref.')
+
+    def plot_reference_lines(self):
+        if hasattr(self, 'ref_lines_and_texts'):
+            for line, text, _, _ in self.ref_lines_and_texts:
+                if line in self.p_main.items:
+                    self.p_main.removeItem(line)
+                if text in self.p_main.items:
+                    self.p_main.removeItem(text)
+
+        self.ref_lines_and_texts = []
+        self.label_items = []
+
+        if not hasattr(self, 'df_ref') or self.df_ref is None or self.df_ref.empty:
+            return
+
+        q_col = next((c for c in ['Q', 'q'] if c in self.df_ref.columns), None)
+
+        y_range = self.p_main.viewRange()[1]
+        y_label_pos = y_range[1] - (y_range[1] - y_range[0]) * 0.05
+
+        for _, row in self.df_ref.iterrows():
+            x_val = row['peak_loc'] * 1e3
+            q_val = int(row[q_col]) if q_col and pd.notna(row[q_col]) else 0
+            
+            p_sig = row['peak_sig'] * 1e3 if pd.notna(row.get('peak_sig')) else 0.0
+            ion_label = f"{str(row['ion'])}\nsigma: {p_sig:.3f} Hz\nh = {int(row['harmonic']):d}"
+            
+            line = pg.InfiniteLine(pos=x_val, angle=90, pen=pg.mkPen('lightgray', width=1.5, style=Qt.DashLine))
+            self.p_main.addItem(line)
+
+            text = pg.TextItem(text=ion_label, color='lightgray', anchor=(0, 0))
+            text.setPos(x_val, y_label_pos)
+            self.p_main.addItem(text)
+            
+            self.label_items.append((x_val, text))
+            self.ref_lines_and_texts.append((line, text, q_val, x_val))
+
+        self.dynamic_labels = []
+
+    def plot_q_histogram(self):
+        self.p_hist_q.clear()
+        self.p_hist_q.addItem(self.line_q_min)
+        self.p_hist_q.addItem(self.line_q_max)
+
+        q_col = next((c for c in ['Q', 'q'] if c in self.df_ref.columns), None)
+        if q_col is None:
+            return
+
+        df_unique_ions = self.df_ref.drop_duplicates(subset=['ion'])
+        q_series = df_unique_ions[q_col].dropna().astype(int)
+
+        if q_series.empty:
+            return
+
+        q_min, q_max = q_series.min(), q_series.max()
+
+        q_counts = q_series.value_counts().sort_index()
+        x_centers = np.arange(q_min, q_max + 1)
+        y_counts = [q_counts.get(q, 0) for q in x_centers]
+
+        bg_q = pg.BarGraphItem(x=x_centers, height=y_counts, width=0.8, brush=(120, 180, 250, 180), pen='w')
+        self.p_hist_q.addItem(bg_q)
+        self.p_hist_q.setXRange(q_min - 1, q_max + 1)
+
+        self.spin_q_min.blockSignals(True)
+        self.spin_q_max.blockSignals(True)
+        self.spin_q_min.setRange(q_min, q_max)
+        self.spin_q_max.setRange(q_min, q_max)
+        self.spin_q_min.setValue(q_min)
+        self.spin_q_max.setValue(q_max)
+        self.spin_q_min.blockSignals(False)
+        self.spin_q_max.blockSignals(False)
+
+        self.line_q_min.setValue(q_min)
+        self.line_q_max.setValue(q_max)
+
+        self.radio_q_filter.setChecked(True)
+        self.on_q_filter_toggled(True)
+
+    def on_q_line_min_dragged(self):
+        val = int(round(self.line_q_min.value()))
+        self.spin_q_min.blockSignals(True)
+        self.spin_q_min.setValue(val)
+        self.spin_q_min.blockSignals(False)
+
+    def on_q_line_max_dragged(self):
+        val = int(round(self.line_q_max.value()))
+        self.spin_q_max.blockSignals(True)
+        self.spin_q_max.setValue(val)
+        self.spin_q_max.blockSignals(False)
+
+    def on_q_spin_min_changed(self, val):
+        self.line_q_min.setValue(val)
+
+    def on_q_spin_max_changed(self, val):
+        self.line_q_max.setValue(val)
+
+    def on_q_filter_toggled(self, checked):
+        self.spin_q_min.setEnabled(not checked)
+        self.spin_q_max.setEnabled(not checked)
+        self.line_q_min.setMovable(not checked)
+        self.line_q_max.setMovable(not checked)
+
+        self.update_main_plot_ref_lines()
+
+    def update_main_plot_ref_lines(self):
+        if not hasattr(self, 'ref_lines_and_texts'):
+            return
+
+        is_filtered = self.radio_q_filter.isChecked()
+        q_start = self.spin_q_min.value()
+        q_end = self.spin_q_max.value()
+        x_range = self.p_main.viewRange()[0]
+
+        for line, text, q_val, x_val in self.ref_lines_and_texts:
+            in_x_view = (x_range[0] <= x_val <= x_range[1])
+
+            if is_filtered:
+                if (q_start <= q_val <= q_end) and in_x_view:
+                    line.setVisible(True)
+                    text.setVisible(True)
+                else:
+                    line.setVisible(False)
+                    text.setVisible(False)
+            else:
+                line.setVisible(in_x_view)
+                text.setVisible(in_x_view)
+
+    def search_ref_ion_info(self):
+        ion_name = self.linedit_search_ref_ion.text().strip()
+        if not ion_name:
+            return
+
+        if not hasattr(self, 'df_ref') or self.df_ref is None or self.df_ref.empty:
+            QMessageBox.warning(self, "Warning", "Please load reference file first!")
+            return
+
+        matched = self.df_ref[self.df_ref['ion'].astype(str) == ion_name]
+        if matched.empty:
+            QMessageBox.warning(self, "Warning", f"Ion '{ion_name}' not found in reference file!")
+            return
+
+        row_0 = matched.iloc[0]
         
-        if num_colors > 0:
-            colors = [pg.intColor(i, num_colors) for i in range(num_colors)]
-            ion_color_map = dict(zip(real_unique_ions, colors))
+        def get_val(row, possible_keys, default="N/A"):
+            for k in possible_keys:
+                if k in row.index and pd.notna(row[k]):
+                    return row[k]
+            return default
+
+        weight_val = get_val(row_0, ['weight', 'Weight'])
+        yield_val = get_val(row_0, ['yield', 'Yield'])
+        rev_freq_val = get_val(row_0, ['rev_freq', 'rev freq', 'RevFreq', 'rev_frequency'])
+        half_life_val = get_val(row_0, ['half_life', 'half life', 'HalfLife', 'halflife'])
+
+        try:
+            w_str = f"{float(weight_val):.3e}" if weight_val != "N/A" else "N/A"
+        except (ValueError, TypeError):
+            w_str = str(weight_val)
+
+        try:
+            y_str = f"{float(yield_val):.3e}" if yield_val != "N/A" else "N/A"
+        except (ValueError, TypeError):
+            y_str = str(yield_val)
+
+        try:
+            rf_str = f"{float(rev_freq_val):.6f}" if rev_freq_val != "N/A" else "N/A"
+        except (ValueError, TypeError):
+            rf_str = str(rev_freq_val)
+
+        hl_str = str(half_life_val)
+
+        res_text = f"{ion_name} in ref. file:\n"
+        res_text += f"weight: {w_str}, yield: {y_str}, rev freq: {rf_str} MHz, half life: {hl_str}\n"
+
+        for _, row in matched.iterrows():
+            h_val = get_val(row, ['harmonic', 'Harmonic'], 0)
+            p_loc_val = get_val(row, ['peak_loc', 'peak_pos', 'freq'], 0.0)
+            p_max_val = get_val(row, ['peak_max', 'height_ion', 'height', 'max_peak'], 0.0)
+
+            try:
+                h_int = int(h_val)
+            except (ValueError, TypeError):
+                h_int = 0
+
+            try:
+                p_loc_flt = float(p_loc_val)
+            except (ValueError, TypeError):
+                p_loc_flt = 0.0
+
+            try:
+                p_max_flt = float(p_max_val)
+            except (ValueError, TypeError):
+                p_max_flt = 0.0
+
+            res_text += f"harmonic: {h_int:d}, peak_loc: {p_loc_flt:.3f} kHz, peak_max: {p_max_flt:.3e}\n"
+
+        self.textedit_ref_info.setPlainText(res_text.strip())
+
+    def update_ion_visualization(self):
+        # 1. 彻底清理主图上所有旧的动态离子标签 (TextItem)
+        if hasattr(self, 'dynamic_labels') and self.dynamic_labels:
+            for old_text_item in self.dynamic_labels:
+                if old_text_item in self.p_main.items:
+                    self.p_main.removeItem(old_text_item)
+            self.dynamic_labels.clear()
         else:
-            ion_color_map = {}
+            self.dynamic_labels = []
 
-        self.current_ion_brushes = [
-            pg.mkBrush(ion_color_map[str(ion)]) if str(ion).strip() != '' else None 
-            for ion in self.df_data['ion']
-        ]
+        if not hasattr(self, 'df_data') or self.df_data is None or self.df_data.empty:
+            return
 
+        # 2. 仅提取当前 df_data 中【实际已经被标记】的有效离子列表
+        real_unique_ions = sorted([str(ion).strip() for ion in self.df_data['ion'].unique() if str(ion).strip() != ''])
+
+        # 3. 构建高对比度离散颜色映射表（黄金分割步长，保证相邻索引颜色极大区分）
+        ion_color_map = {}
+        GOLDEN_RATIO_CONJUGATE = 0.618033988749895
+
+        for i, ion_str in enumerate(real_unique_ions):
+            hue = int(((i * GOLDEN_RATIO_CONJUGATE) % 1.0) * 360.0)
+            color = pg.mkColor('w')
+            color.setHsv(hue, 255, 255)
+            ion_color_map[ion_str] = color
+
+        # 4. 刷新数据点的填充颜色刷 (Brush)
+        self.current_ion_brushes = []
+        for ion in self.df_data['ion']:
+            ion_str = str(ion).strip()
+            if ion_str != '' and ion_str in ion_color_map:
+                self.current_ion_brushes.append(pg.mkBrush(ion_color_map[ion_str]))
+            else:
+                self.current_ion_brushes.append(None)
+
+        # 5. 刷新散点图表颜色的呈现
         self.on_colorbar_levels_changed()
 
-        if not hasattr(self, 'dynamic_labels'):
-            self.dynamic_labels = []
-        for old_text_item in self.dynamic_labels:
-            self.p_main.removeItem(old_text_item)
-        self.dynamic_labels.clear()
-
+        # 6. 重新绘制离子标签（核心改进：谐波标准化清洗与重叠中心合并）
         for ion_name in real_unique_ions:
-            df_sub = self.df_data[self.df_data['ion'] == ion_name]
+            df_sub = self.df_data[self.df_data['ion'] == ion_name].copy()
             if df_sub.empty:
                 continue
-            
-            # 优先根据 harmonic 维度按 peak_pos 均值定位
-            unique_harmonics = df_sub['harmonic'].dropna().unique()
-            if len(unique_harmonics) > 0:
-                for h in unique_harmonics:
-                    _df_sub = df_sub[df_sub['harmonic'] == h]
+
+            ion_color = ion_color_map.get(ion_name, pg.mkColor('w'))
+
+            harmonics_clean = []
+            for h in df_sub['harmonic'].dropna().values:
+                try:
+                    harmonics_clean.append(int(round(float(h))))
+                except (ValueError, TypeError):
+                    pass
+            unique_h_list = sorted(list(set(harmonics_clean)))
+
+            if len(unique_h_list) > 0:
+                for h in unique_h_list:
+                    _df_sub = df_sub[df_sub['harmonic'].apply(
+                        lambda x: pd.notna(x) and int(round(float(x))) == h if str(x).replace('.','',1).isdigit() else False
+                    )]
+                    if _df_sub.empty:
+                        continue
+                    
                     x_center = _df_sub['peak_pos'].mean()
                     y_position = _df_sub['height_ion'].min()
-                    
-                    text_item = pg.TextItem(text=str(ion_name), color=ion_color_map[ion_name], anchor=(0.5, 0))
+
+                    text_item = pg.TextItem(text=str(ion_name), color=ion_color, anchor=(0.5, 0))
                     text_item.setPos(x_center, y_position)
                     self.p_main.addItem(text_item)
                     self.dynamic_labels.append(text_item)
             else:
-                # 容错降级：若缺少 harmonic，直接用该离子所有点 peak_pos 的均值定位
                 x_center = df_sub['peak_pos'].mean()
                 y_position = df_sub['height_ion'].min()
-                
-                text_item = pg.TextItem(text=str(ion_name), color=ion_color_map[ion_name], anchor=(0.5, 0))
+
+                text_item = pg.TextItem(text=str(ion_name), color=ion_color, anchor=(0.5, 0))
                 text_item.setPos(x_center, y_position)
                 self.p_main.addItem(text_item)
-                self.dynamic_labels.append(text_item)
+                self.dynamic_labels.append(text_item) 
 
     def on_roi_toggled(self, checked):
         if checked:
@@ -653,63 +1148,10 @@ class FastLargeDataPlotter(QMainWindow):
         self.linedit_ionfreqs.setText(str(curr_dict))
         self.linedit_search_ion.clear()
 
-    def add_refIons(self):
-        self.btn_addRef.setEnabled(False)
-        self.btn_addRef.setText('Adding ions ...')
-        try:
-            list_vals = ast.literal_eval(self.linedit_refIons.text())
-            for ion, ion_info in list_vals.items():
-                x_val = ion_info[0]
-                ion_label = ion + '\nsigma: {:.3f}\nh = {:d}'.format(ion_info[-1], ion_info[1])
-
-                line = pg.InfiniteLine(pos=x_val, angle=90, pen=pg.mkPen('lightgray', width=1.5, style=Qt.DashLine))
-                self.p_main.addItem(line)
-                text = pg.TextItem(text=ion_label, color='lightgray', anchor=(0, 0))
-                self.p_main.addItem(text)
-        except Exception as e:
-            QMessageBox.critical(
-                self,
-                "Input format error",
-                f"Input dict format error! \n\nError: {e}\n\nPlease check and input again."+"\n\n\nExample: {'195Os75(1)+':[308000756.01, 204, 324.786], ...}",
-                QMessageBox.Ok
-            )
-            self.btn_addRef.setEnabled(True)
-            self.btn_addRef.setText('Add ref.')
-            return
-            
-        try:
-            self.label_items.append((x_val, text))
-        except Exception as e:
-            QMessageBox.critical(
-                self,
-                "Adding error",
-                f"Adding error! \n\nNeeded to load files first!",
-                QMessageBox.Ok
-            )
-            self.btn_addRef.setEnabled(True)
-            self.btn_addRef.setText('Add ref.')
-
-        self.btn_addRef.setEnabled(True)
-        self.btn_addRef.setText('Add ref.')
-
-    def plot_reference_lines(self):
-        for _, row in self.df_ref.iterrows():
-            x_val = row['peak_loc'] * 1e3
-            ion_label = row['ion'] + '\nsigma: {:.3f}\nh = {:d}'.format(row['peak_sig'] * 1e3, int(row['harmonic']))
-            
-            line = pg.InfiniteLine(pos=x_val, angle=90, pen=pg.mkPen('lightgray', width=1.5, style=Qt.DashLine))
-            self.p_main.addItem(line)
-
-            text = pg.TextItem(text=ion_label, color='lightgray', anchor=(0, 0))
-            self.p_main.addItem(text)
-            self.label_items.append((x_val, text))
-
-        self.dynamic_labels = []
-
     def plot_data(self):
         times = self.df_data['exist_time'].values
-        t_min = times.min() if len(times) > 0 else 0.0
-        t_max = times.max() if len(times) > 0 else 2.9
+        t_min = float(times.min()) if len(times) > 0 else 0.0
+        t_max = float(times.max()) if len(times) > 0 else 2.9
         if t_max == t_min:
             t_max = t_min + 1e-5
 
@@ -741,7 +1183,7 @@ class FastLargeDataPlotter(QMainWindow):
                 self.colorbar = pg.ColorBarItem(values=(t_min, t_max), colorMap=self.pg_cmap, label='Exist Time (s)')
             except TypeError:
                 self.colorbar = pg.ColorBarItem(values=(t_min, t_max), cmap=self.pg_cmap, label='Exist Time (s)')
-            
+
             if hasattr(self.colorbar, 'setPlot'):
                 self.colorbar.setPlot(self.p_main)
             else:
@@ -749,7 +1191,7 @@ class FastLargeDataPlotter(QMainWindow):
                     self.colorbar.setImageItem(None, insertIn=self.p_main)
                 except TypeError:
                     self.win.addItem(self.colorbar, row=0, col=2)
-            
+
             self.colorbar.sigLevelsChanged.connect(self.on_colorbar_levels_changed)
         else:
             self.colorbar.setLevels((t_min, t_max))
@@ -762,6 +1204,20 @@ class FastLargeDataPlotter(QMainWindow):
         self.p_main.addItem(self.h_line, ignoreBounds=True)
         self.p_main.scene().sigMouseMoved.connect(self.on_mouse_moved)
 
+    def on_t_spin_changed(self):
+        if not hasattr(self, 'colorbar'):
+            return
+        t_min = self.spin_t_min.value()
+        t_max = self.spin_t_max.value()
+        if t_max <= t_min:
+            t_max = t_min + 1e-5
+
+        self.colorbar.blockSignals(True)
+        self.colorbar.setLevels((t_min, t_max))
+        self.colorbar.blockSignals(False)
+
+        self.on_colorbar_levels_changed()
+
     def on_colorbar_levels_changed(self):
         if not hasattr(self, 'df_data') or self.df_data is None or self.df_data.empty:
             return
@@ -769,6 +1225,13 @@ class FastLargeDataPlotter(QMainWindow):
         c_min, c_max = self.colorbar.levels()
         if c_max == c_min:
             c_max = c_min + 1e-5
+
+        self.spin_t_min.blockSignals(True)
+        self.spin_t_max.blockSignals(True)
+        self.spin_t_min.setValue(float(c_min))
+        self.spin_t_max.setValue(float(c_max))
+        self.spin_t_min.blockSignals(False)
+        self.spin_t_max.blockSignals(False)
 
         times = self.df_data['exist_time'].values
         norm_times = np.clip((times - c_min) / (c_max - c_min), 0.0, 1.0)
@@ -834,16 +1297,20 @@ class FastLargeDataPlotter(QMainWindow):
 
     def gmm_end(self, possible_ion_range, possible_harmonic_range):
         self.df_data['ion'] = possible_ion_range
-        self.df_data['harmonic'] = possible_harmonic_range
         
-        # 触发着色与打标注渲染
+        cleaned_h = []
+        for val in possible_harmonic_range:
+            try:
+                cleaned_h.append(int(round(float(val))))
+            except (ValueError, TypeError):
+                cleaned_h.append(np.nan)
+                
+        self.df_data['harmonic'] = cleaned_h
+        
         self.update_ion_visualization()
-
         self.btn_gmm.setEnabled(True)
         self.btn_gmm.setText('GMM run')
-        
-        # GMM 运行完成后，自动将 init ion freqs 重置为 {}
-        self.linedit_ionfreqs.setText('{}')
+        self.linedit_ionfreqs.setText('{}') 
 
     def result_clear(self):
         self.btn_clear.setEnabled(False)
@@ -870,7 +1337,6 @@ class FastLargeDataPlotter(QMainWindow):
         self.btn_csvSave.setEnabled(False)
         self.btn_csvSave.setText('Saving .csv ...')
         try:
-            # 根据 ref. file 补全 'm/q' 与 'gamma' 列
             if hasattr(self, 'df_ref') and self.df_ref is not None:
                 if 'm/q' in self.df_ref.columns:
                     mq_map = dict(zip(self.df_ref['ion'], self.df_ref['m/q']))
@@ -890,11 +1356,9 @@ class FastLargeDataPlotter(QMainWindow):
                     if col not in self.df_data.columns:
                         self.df_data[col] = np.nan
 
-            # 保存包含原始全量列以及离子离散分类列的数据集
             save_path = os.path.join(self.linedit_csvFolder.text().strip(), self.linedit_filename.text().strip())
             self.df_data.to_csv(save_path, index=False)
 
-            # 保存成功后询问绘制 σf/f 曲线
             reply = QMessageBox.question(
                 self,
                 'Plot Request',
@@ -964,10 +1428,8 @@ class FastLargeDataPlotter(QMainWindow):
 
         for x_val, text_item in self.label_items:
             text_item.setPos(x_val, y_label_pos)
-            if x_val > x_range[0] and x_val < x_range[1]:
-                text_item.setVisible(True)
-            else:
-                text_item.setVisible(False)
+
+        self.update_main_plot_ref_lines()
 
         mask = (self.df_data['peak_pos'] >= x_range[0]) & (self.df_data['peak_pos'] <= x_range[1]) & \
                (self.df_data['height_ion'] >= y_range[0]) & (self.df_data['height_ion'] <= y_range[1])

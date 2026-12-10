@@ -1,0 +1,90 @@
+# ==============================================================================
+# 在线/离线单离子频谱分析流水线配置文件（新版定型）
+# ==============================================================================
+
+paths:
+  # NAS A：上游切注入程序生成的 *_spectrogram.npz 所在目录
+  npz_input_dir: "/mnt/nas_DAQRoom/analyzed_data/puyuan84_data/data/8224_TestModePY84_26-03-25_11-35-05/cutInjection"
+  # NAS A：DAQ 持续写入的原始 .data 文件所在目录
+  raw_data_dir: "/mnt/nas00/2025_209BiExp/nas82/raw_data/puyuan84_data/Data/8224_TestModePY84_26-03-25_11-35-05"
+  # 探测器与通道前缀（如 PY84ch1 或 PY82ch1）
+  channel_prefix: "PY84ch1"
+  # 训练好的通用平移不变 CNN 权重路径
+  cnn_model_path: "./weights/universal_ion_cnn.pth"
+
+  # NAS B：最终单注入 .csv 结果输出目录（每次有信号注入生成一个独立 .csv）
+  csv_output_dir: "/mnt/nas_results/8224_ion_csv"
+  # 状态账本路径（记录已处理/空注入状态，支持重启断点续传）
+  state_ledger_path: "/mnt/nas_results/8224_ion_csv/_pipeline_state.jsonl"
+
+step1_cnn:
+  # 放行阈值：0.35~0.40 可在几乎零漏检前提下过滤纯本底空注入
+  threshold: 0.35
+  device: "cpu"
+
+step2_reconstruct:
+  # BrPLS 平滑因子与降采样加速倍率
+  brpls_lam: 1.0e8
+  brpls_downsample: 16
+  # CWT 双门限滞后重构参数
+  cwt_k_high: 8.0
+  cwt_k_low: 1.8
+
+step3_decay:
+  # 1. 平均重构谱寻峰门限
+  peak_snr_factor: 6.0
+
+  # 2. 共模磁场晃动追踪与合并（仅限几百 Hz 实测晃动尺度，保护 ~1 kHz 同质异能态）
+  drift_search_hz: 3000.0
+  drift_ref_frame_snr: 3.5
+  jitter_max_freq_diff: 600.0
+  jitter_min_cm_shift_hz: 120.0
+  jitter_rebound_max_dur: 1.2
+  jitter_overlap_max_ratio: 0.35
+
+  # 3. 瀑布图可见性校验（不可见弱峰标 valid=0）与 BIC 单变点状态机
+  min_waterfall_frame_snr: 2.7
+  min_waterfall_roll3_snr: 3.3
+  min_bic_gain: 15.0
+  min_step_snr: 5.0
+  bg_return_max_snr: 1.8
+  bg_return_ratio: 0.22
+  min_segment_frames: 2
+
+  # 4. 真子母核配对与 SOS 零相位 IQ 包络拟合
+  freq_delta_thresh: 8000.0
+  normal_time_window: 0.10
+  strict_time_window: 0.02
+  envelope_bw: 900.0
+  envelope_bw_min: 800.0
+  envelope_bw_max: 1200.0
+  fit_half_window_s: 0.6
+  iq_guard_start_s: 0.0           # 直流注入无踢轨瞬态，保留 t=0 完整波形
+  iq_guard_end_s: 0.0
+  min_fit_amp_snr: 5.0
+
+  # 5. 二级衰变链与空 CSV 控制
+  enable_state3: false
+  write_empty_csv: false
+
+runtime:
+  # 并发工作线程数：在线双 NAS 读写建议 2~4，避免抢占 DAQ 写入带宽
+  max_workers: 4
+  # 内存中最多缓存的 Preprocessing(.data) 实例数
+  data_cache_size: 3
+  # NAS A 文件就绪校验（防读到未写完的半成品）
+  npz_stable_sec: 2.5
+  raw_data_expected_bytes: 0      # 0 表示仅校验非空与 mtime 稳定；确定固定大小时可填具体字节数
+  raw_data_stable_sec: 3.0
+  # 离线 batch 模式遇到文件未就绪时的最大复检次数（防止无限死等）
+  batch_max_retries: 2
+  # 在线监听模式 (--mode watch) 轮询间隔 (秒)
+  poll_interval_sec: 5.0
+
+debug:
+  # 总开关：服务器全量跑时建议 false；排查特定注入时改 true 或命令行加 --debug
+  enabled: false
+  debug_dir: "./debug_artifacts"
+  save_avg_spec: true
+  save_baseline: true
+  save_reconstruct: true
