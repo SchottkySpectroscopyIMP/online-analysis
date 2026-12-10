@@ -129,31 +129,8 @@ if __name__ == '__main__':
     processor.run(WIN_LEN, N_AVER, OVERLAPR, N_HOP, TODO)
 ```
 
-> **Method 2 (via `Python 3`)**: employ CNN to distinguish ion signals, and use CWT to reconstruct spectra with pure ion signals from the estimated baseline.
+> Method 2 (via `Python 3`): employ CNN to distinguish ion signal, use CWT to reconstruct spectrum with pure ion signal from estimated baseline
 
-* **Prerequisites:** Needed results from `human_recognition.py` for CNN. But not necessary to do this every time. Only if the current data differs significantly from the previous training set (for example, if the resonance peaks are significantly offset) is it necessary to repeat the process.
-* **Script Preparation:** All required scripts are located in the `CNN/` directory. Ensure the following core scripts are kept in the same folder:
-  * `extracting_ion_information.py`
-  * `generate_run_pipeline.py`
-  * `nonparams_est.py`
-  * `reconstruct_spectrum.py`
-  * `preprocessing.py` *(Note: Note: A copy of this script is already included in the `CNN/` folder for your convenience).*
-* **Execution Workflow:** 
-  1. Run `generate_run_pipeline.py`.
-  2. Follow the on-screen prompts to fill in your configurations.
-  3. A customized run script will be automatically generated in the same directory.
-  4. Execute the newly generated script to start the analysis.
-
-```bash
-# 1. Navigate to the CNN directory
-cd CNN/
-
-# 2. Run the pipeline generator and follow the interactive prompts
-python generate_run_pipeline.py
-
-# 3. After the generator finishes, run the newly created execution file
-# (Replace 'generated_run_file.py' with the actual filename produced)
-python generated_run_file.py
 * Needed results from `human_recognition.py` for CNN. But not necessary to do this every time. Only if the current data differs significantly from the previous training set (for example, if the resonance peaks are significantly offset) is it necessary to repeat the process.
 * If there is at least one ion in the .data file, a corresponding .csv result will be generated.
 * Detailed showed in `ion_pipeline`
