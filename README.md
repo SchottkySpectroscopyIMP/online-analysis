@@ -13,9 +13,10 @@ Archive: online SIMS/SMS experiment processing pipeline
 
 ## Usage
 
-1. Start the DAQ device (RIGOL 4-channel RF DAQ system). Run `data_looper.py` to cut the .data files based on injection and save them into PSD data files or/and pictures.
+1. Start the DAQ device (RIGOL 4-channel RF DAQ system). Cut the .data files based on injection and save them into PSD data files or/and pictures.
 
-* make sure `preprocessing.py` and `data_looper.py` are in the same folder.
+* make sure `preprocessing.py`, `data_looper.py`, and `run_looper.py` are in the same folder. See details in `cut_injection`.
+* confiugre is showed in `run_looper.py`.
 * `Ctrl + C` is the hotkey for quitting the program.
 
 > **Note for CERN ROOT users:** 
@@ -26,8 +27,17 @@ Archive: online SIMS/SMS experiment processing pipeline
 SOURCE_DIR = '/'  				# path for raw IQ data files
 OUTPUT_DIR = '/'  				# path for produced files
 FILE_PREFIX = 'PY82ch1'  		# based on the real IQ data prefix, example sourced from 'PY82ch1_0.data'
+
 EXPECTED_SIZE = 1024*1024*1024  # size of the raw IQ data file, Bytes
 CHECK_INTERVAL = 0.5  			# time interval for checking the SOURCE_DIR, seconds
+STABLE_TIME = 2.5               # stable window with a constant file size in online mode, sec 
+MAX_WORKERS = 6					# Maximum number of cores in the process pool
+WAIT_LOG_INTERVAL = 15.0		# interval between terminal messages when a file is not ready, sec
+START_INDEX = None				# file start index, default None
+END_INDEX = None				# file end index, default None
+RESUME_FROM_PREV = True			# if START_INDEX is not None, 
+								#	True = if there is an 'incomplete' entrywith a prefix in the output directory, it will be concatenated; otherwise, start from the first trigger
+								# 	False = force ignore the 'incomplete' history, start from the first trigger at START_INDEX
 
 WIN_LEN = 262144		# window length of the PSD
 N_AVER = 4				# average number of one frame
