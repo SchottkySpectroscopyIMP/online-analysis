@@ -3,7 +3,8 @@
 """
 offline_refine/phase_corrector.py
 基于零均值共模磁场相位曲线 Ψ(t) 的全离子时域相位反补偿、
-高分辨相干频谱重提取、多离子解叠检验，以及残余非共模慢漂质量评估模块。
+高分辨相干频谱重提取、多离子解叠检验、残余非共模慢漂质量评估，
+以及修正前/后同网格局部 STFT 线性谱导出模块。
 """
 
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ class PhaseCorrectConfig:
     res_smooth_ms: float = 50.0
     anomaly_rms_hz: float = 10.0     # 单离子去晃动后 50ms 平滑残差 RMS >= 10 Hz 标为异常漂移
     anomaly_ptp_hz: float = 35.0     # 或平滑残差峰峰值 >= 35 Hz 标为异常漂移
-    compute_raw_comparison: bool = True  # 批处理开启 --fast 时置 False，跳过未修正解调提速 ~2x
+    compute_raw_comparison: bool = True  # 全域批处理开启 --fast 时置 False；但只要在 keep_spectra_indices 中仍强制计算 raw
 
 
 @dataclass
@@ -63,13 +64,16 @@ class RefinedPeakResult:
     res_slow_ptp_hz: float = np.nan
     is_anomalous_drift: bool = False
     sub_peaks_hz: List[float] = field(default_factory=list)
+    # 局部相干谱与 STFT 缓存（仅对 keep_spectra_indices 填充）
     f_rel_hz: Optional[np.ndarray] = None
     psd_raw_coh: Optional[np.ndarray] = None
     psd_corr_coh: Optional[np.ndarray] = None
     stft_t: Optional[np.ndarray] = None
     stft_f_hz: Optional[np.ndarray] = None
-    stft_raw_db: Optional[np.ndarray] = None
-    stft_corr_db: Optional[np.ndarray] = None
+    stft_raw_psd: Optional[np.ndarray] = None    # (F_sub, T) 线性功率谱
+    stft_corr_psd: Optional[np.ndarray] = None   # (F_sub, T) 线性功率谱
+    stft_raw_db: Optional[np.ndarray] = None     # (F_sub, T) dB，供诊断绘图使用
+    stft_corr_db: Optional[np.ndarray] = None    # (F_sub, T) dB，供诊断绘图使用
 
 
 def _gaussian_model(x: np.ndarray, amp: float, mu: float, sigma: float, bg: float) -> np.ndarray:
@@ -200,10 +204,7 @@ def _compute_residual_slow_drift(
     search_radius_hz: float,
     smooth_ms: float = 50.0,
 ) -> Tuple[float, float]:
-    """
-    直接利用去晃动后的活跃段基带波形 z_corr_active，评估单离子的残余非共模慢漂/跃变强度：
-    返回 (res_slow_rms_hz, res_slow_ptp_hz)。
-    """
+    """利用去晃动后的活跃段基带波形评估单离子残余非共模慢漂强度 (rms_hz, ptp_hz)。"""
     ft_cfg = FieldTrackConfig()
     _, df_res, _ = _extract_single_peak_fine_series(
         z_corr_active, fs_bb, search_radius_hz=max(50.0, search_radius_hz), cfg=ft_cfg
@@ -226,11 +227,12 @@ def _compute_residual_slow_drift(
     return float(np.std(sm)), float(np.ptp(sm))
 
 
-def _compute_local_stft_db(
+def _compute_local_stft(
     z: np.ndarray,
     fs_bb: float,
     cfg: PhaseCorrectConfig,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """返回 (t_stft, f_stft, sxx_linear, sxx_db)，直接保留无损线性功率谱。"""
     nperseg = max(32, int(round(cfg.stft_win_ms * 1e-3 * fs_bb)))
     nperseg = min(nperseg, len(z))
     noverlap = int(round(nperseg * cfg.stft_overlap_ratio))
@@ -248,6 +250,16 @@ def _compute_local_stft_db(
     f_stft = np.fft.fftshift(f_stft)
     sxx = np.fft.fftshift(sxx, axes=0)
     sxx_db = 10.0 * np.log10(np.maximum(sxx, 1e-30))
+    return t_stft, f_stft, sxx, sxx_db
+
+
+def _compute_local_stft_db(
+    z: np.ndarray,
+    fs_bb: float,
+    cfg: PhaseCorrectConfig,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """向后兼容包装器（供 diagnose_harmonics.py 等脚本调用）。"""
+    t_stft, f_stft, _, sxx_db = _compute_local_stft(z, fs_bb, cfg)
     return t_stft, f_stft, sxx_db
 
 
@@ -260,11 +272,13 @@ def correct_injection_peaks(
     track_res: FieldTrackResult,
     cfg: Optional[PhaseCorrectConfig] = None,
     keep_spectra_indices: Optional[List[int]] = None,
+    target_indices: Optional[List[int]] = None,
 ) -> List[RefinedPeakResult]:
     if cfg is None:
         cfg = PhaseCorrectConfig()
 
     keep_set = set(keep_spectra_indices) if keep_spectra_indices is not None else set()
+    target_set = set(target_indices) if target_indices is not None else None
     ref_set = set(track_res.ref_indices)
     nn_gaps = compute_nearest_neighbor_gaps(peaks)
 
@@ -272,6 +286,9 @@ def correct_injection_peaks(
 
     results: List[RefinedPeakResult] = []
     for idx, p in enumerate(peaks):
+        if target_set is not None and idx not in target_set:
+            continue
+
         f0 = float(p["peak_pos"])
         orig_sig = float(p.get("sigma", 0.0))
         orig_err = float(p.get("err_pos", np.nan))
@@ -293,6 +310,7 @@ def correct_injection_peaks(
             target_fs_hz=target_fs,
         )
 
+        # 只要需要导出 STFT .npz 或开启修正前对比，就强制计算同参数未修正基带波形 z_raw
         need_raw = cfg.compute_raw_comparison or (idx in keep_set)
         z_raw = None
         if need_raw:
@@ -335,7 +353,6 @@ def correct_injection_peaks(
 
         sub_peaks = _detect_resolved_subpeaks(f_rel, psd_corr_c, f0, fit_win, cfg)
 
-        # 残余非共模慢漂/跃变质量评估（仅针对可见单离子，直接复用 z_corr_act，无额外解调开销）
         res_rms, res_ptp = np.nan, np.nan
         is_anom = False
         if (not is_multi) and (valid == 1):
@@ -372,19 +389,25 @@ def correct_injection_peaks(
             sub_peaks_hz=sub_peaks,
         )
 
-        if idx in keep_set and z_raw is not None:
+        if idx in keep_set:
             plot_half = cfg.plot_zoom_hz if cfg.plot_zoom_hz > 0 else min(max(fit_win * 1.4, 900.0), 0.46 * fs_bb)
             plot_mask = np.abs(f_rel) <= plot_half
             item.f_rel_hz = f_rel[plot_mask]
-            item.psd_raw_coh = psd_raw_c[plot_mask]
             item.psd_corr_coh = psd_corr_c[plot_mask]
-            st_t, st_f, st_raw = _compute_local_stft_db(z_raw, fs_bb, cfg)
-            _, _, st_corr = _compute_local_stft_db(z_corr, fs_bb, cfg)
+            if psd_raw_c is not None:
+                item.psd_raw_coh = psd_raw_c[plot_mask]
+
+            st_t, st_f, st_corr_lin, st_corr_db = _compute_local_stft(z_corr, fs_bb, cfg)
             st_mask = np.abs(st_f) <= plot_half
             item.stft_t = st_t
             item.stft_f_hz = st_f[st_mask]
-            item.stft_raw_db = st_raw[st_mask, :]
-            item.stft_corr_db = st_corr[st_mask, :]
+            item.stft_corr_psd = st_corr_lin[st_mask, :].astype(np.float32)
+            item.stft_corr_db = st_corr_db[st_mask, :]
+
+            if z_raw is not None:
+                _, _, st_raw_lin, st_raw_db = _compute_local_stft(z_raw, fs_bb, cfg)
+                item.stft_raw_psd = st_raw_lin[st_mask, :].astype(np.float32)
+                item.stft_raw_db = st_raw_db[st_mask, :]
 
         results.append(item)
 
