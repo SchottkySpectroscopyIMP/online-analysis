@@ -15,17 +15,27 @@ python -m offline_refine.run_refine \
     --workers 2
 ```
 
-2. Full-data batch processing (We recommend adding `--fast` on the server and setting `--workers` to 4; this skips repeated demodulation before correction and doubles throughput immediately.)
+2. Full-data batch processing (skip unotable peak)
 ```Powershell
+# no STFT output
 python -m offline_refine.run_refine \
     --csv-dir CSV_DIR \
     --npz-dir NPZ_DIR \
     --data-dir DATA_DIR \
     --out-dir OUTPUT_DIR \
-    --workers 4 --fast
+    --workers 4 --fast --stft-valid-only
+
+# STFT output
+python -m offline_refine.run_refine \
+    --csv-dir CSV_DIR \
+    --npz-dir NPZ_DIR \
+    --data-dir DATA_DIR \
+    --out-dir OUTPUT_DIR \
+    --workers 4 --fast --save-stft --stft-valid-only
 ```
 
-3. Run the program using the specified .csv file and output the spectral files (`OUTPUT_DIR/stft_npz/`) before and after STFT correction.
+
+3. Run the program using the specified .csv file and output the spectral files (`OUTPUT_DIR/stft_npz/(seq_curr:04d)/`) before and after STFT correction.
 ```Powershell
 python -m offline_refine.run_refine \
 	--cust-csv-path <custom .csv path>
@@ -33,5 +43,5 @@ python -m offline_refine.run_refine \
 	--npz-dir NPZ_DIR \
 	--data-dir DATA_DIR \
 	--out-dir OUTPUT_DIR \
-	--workers 2 --fast
+	--workers 2
 ```

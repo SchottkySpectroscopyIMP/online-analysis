@@ -257,18 +257,21 @@ def _match_custom_rows_to_full_peaks(
 
 
 def _save_peak_stft_npz(
-    stft_dir: str,
+    stft_root_dir: str,
+    seq_curr: int,
     inj_stem: str,
     r: RefinedPeakResult,
     track_res,
 ) -> str:
-    """将单个目标峰的去晃动高分辨 STFT 与相干谱保存为标准 .npz（返回相对 out_dir 的文件名）。"""
-    os.makedirs(stft_dir, exist_ok=True)
+    """将单个目标峰的去晃动高分辨 STFT 与相干谱按 seq_curr 分子目录保存（返回相对 out_dir 路径）。"""
+    seq_subdir = f"{int(seq_curr):04d}"
+    target_dir = os.path.join(stft_root_dir, seq_subdir)
+    os.makedirs(target_dir, exist_ok=True)
+
     fname = f"{inj_stem}_p{r.index:02d}.npz"
-    out_path = os.path.join(stft_dir, fname)
+    out_path = os.path.join(target_dir, fname)
 
     payload = {
-        # 标准命名与维度 (T, F)，与主流水线 *_spectrogram.npz 保持完全一致
         "frequencies": (r.orig_pos + r.stft_f_hz).astype(np.float64),
         "times": r.stft_t.astype(np.float64),
         "psd_arrays": r.stft_corr_psd.T.astype(np.float32),
@@ -292,7 +295,8 @@ def _save_peak_stft_npz(
     tmp_path = out_path + ".tmp.npz"
     np.savez_compressed(tmp_path, **payload)
     os.replace(tmp_path, out_path)
-    return os.path.join("stft_npz", fname)
+    # 统一用 POSIX 斜杠记录相对路径，Windows/Linux 下 os.path.join(out_dir, rel) 均可直接读取
+    return f"stft_npz/{seq_subdir}/{fname}"
 
 
 def _discover_folder_jobs(
@@ -431,6 +435,7 @@ def _process_single_job(
     track_cfg: FieldTrackConfig,
     corr_cfg: PhaseCorrectConfig,
     save_stft: bool,
+    stft_valid_only: bool = False,
 ) -> Tuple[Dict, List[Dict], List[Tuple[int, Dict]]]:
     """执行单次注入精修，返回 (summary_row, anomaly_rows, ordered_output_rows)。"""
     t0 = time.perf_counter()
@@ -546,12 +551,13 @@ def _process_single_job(
             cfg=track_cfg,
         )
 
-        # 4. 对目标峰施加相位反补偿（需要导出 STFT 时传入 keep_spectra_indices）
-        keep_idx = (
-            unique_target_indices
-            if (save_stft and unique_target_indices is not None)
-            else (list(range(len(peaks))) if save_stft else None)
-        )
+        # 4. 对目标峰施加相位反补偿（--stft-valid-only 在此直接过滤 valid==0，省去无效解调与 STFT 计算）
+        if save_stft:
+            base_keep = unique_target_indices if unique_target_indices is not None else list(range(len(peaks)))
+            keep_idx = [i for i in base_keep if int(peaks[i].get("valid", 1)) == 1] if stft_valid_only else base_keep
+        else:
+            keep_idx = None
+
         refined: List[RefinedPeakResult] = correct_injection_peaks(
             peaks=peaks,
             iq_data=iq_data,
@@ -565,13 +571,15 @@ def _process_single_job(
         )
         res_by_idx = {r.index: r for r in refined}
 
-        # 5. 保存 STFT .npz（每个唯一目标峰只保存一次）
+        # 5. 按 seq_curr 分子目录保存 STFT .npz
         stft_rel_map: Dict[int, str] = {}
         if save_stft:
             stft_dir = os.path.join(out_dir, "stft_npz")
             for idx_k, r in res_by_idx.items():
                 if r.stft_corr_psd is not None and r.stft_f_hz is not None and r.stft_t is not None:
-                    stft_rel_map[idx_k] = _save_peak_stft_npz(stft_dir, job["inj_stem"], r, track_res)
+                    stft_rel_map[idx_k] = _save_peak_stft_npz(
+                        stft_dir, job["seq_curr"], job["inj_stem"], r, track_res
+                    )
 
         # 6. 组装输出行并收集异常跳变事例
         out_rows: List[Dict] = []
@@ -667,6 +675,7 @@ def main():
     parser.add_argument("--stft-zoom-hz", type=float, default=0.0, help="Optional half-span zoom in Hz for saved STFT .npz (0 = auto)")
     parser.add_argument("--anomaly-rms-hz", type=float, default=10.0, help="Threshold for res_slow_rms_hz anomaly flag (default: 10)")
     parser.add_argument("--anomaly-ptp-hz", type=float, default=35.0, help="Threshold for res_slow_ptp_hz anomaly flag (default: 35)")
+    parser.add_argument("--stft-valid-only", action="store_true", help="Skip valid==0 peaks when saving local STFT .npz")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -702,7 +711,8 @@ def main():
     mode_tag = "CUSTOM-CSV" if is_custom_mode else "FULL-FOLDER"
     print(
         f"[INFO] Mode={mode_tag} | Prefix={prefix} | Pending={total_jobs} injections across {len(groups)} .data files "
-        f"(skipped {skipped}) | workers={args.workers} | fast={args.fast} | save_stft={save_stft}"
+    f"(skipped {skipped}) | workers={args.workers} | fast={args.fast} | "
+    f"save_stft={save_stft} | stft_valid_only={args.stft_valid_only}"
     )
 
     summary_csv = os.path.join(args.out_dir, "_refine_summary.csv")
