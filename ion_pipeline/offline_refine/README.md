@@ -45,3 +45,15 @@ python -m offline_refine.run_refine \
 	--out-dir OUTPUT_DIR \
 	--workers 2
 ```
+
+## Diagose
+
+1. Test results of specified .csv file
+```Powershell
+python -m offline_refine.plot_wide_window_compare \
+	--out-dir <output .png path> \
+	--data-dir DATA_DIR \
+	--save-wide-npz \
+	--pdf <output .pdf for total>
+	--workers 4
+```
