@@ -18,7 +18,7 @@ import numpy as np
 from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import median_filter
-from scipy.signal import resample_poly, spectrogram
+from scipy.signal import butter, resample_poly, sosfiltfilt, spectrogram
 
 
 @dataclass
@@ -50,6 +50,9 @@ class FieldTrackConfig:
     global_align_inner_iters: int = 4           # 交替全局刻度对齐内循环轮数
     fine_max_iters: int = 3                     # 外循环重居中最大轮数
     fine_converge_hz: float = 5.0               # 残余峰值小于 5 Hz 即收敛
+    fine_frame_snr_min: float = 5.0             # 从 4.0 略收紧至 5.0，挡掉弱帧底噪尖刺
+    single_spike_reject_hz: float = 70.0        # 单峰 18 ms 局域滑动中值离群剔除阈值
+    fine_lowpass_hz: float = 80.0               # 严格零相位低通截止频率（保真 50 Hz 纹波，根除 >120 Hz 锯齿）
 
     # 4. Stage 2b: 极端无单峰时的宽峰 ROI 互相关兜底参数
     max_rois_fallback: int = 8
@@ -569,8 +572,33 @@ def _extract_single_peak_fine_series(
             off = _parabolic_offset(float(specs[i, k - 1]), float(specs[i, k]), float(specs[i, k + 1]))
         df_res[i] = float(freqs_fft[k]) + off * df_fft
 
+    # 防线 1：单峰时间连续性去毛刺（剔除孤立单帧噪声跳抓）
+    valid_idx = np.where(np.isfinite(df_res))[0]
+    if len(valid_idx) >= 7:
+        win_m = min(9, len(valid_idx) if len(valid_idx) % 2 == 1 else len(valid_idx) - 1)
+        med_local = median_filter(df_res[valid_idx], size=win_m, mode="nearest")
+        bad = np.abs(df_res[valid_idx] - med_local) > cfg.single_spike_reject_hz
+        df_res[valid_idx[bad]] = np.nan
+
     return t_centers, df_res, snr_arr
 
+
+def _lowpass_zero_phase_delta(t_grid: np.ndarray, delta: np.ndarray, cutoff_hz: float) -> np.ndarray:
+    """对追踪出的相对频漂 δ(t) 做 5 点去刺 + 4 阶零相位低通，保真 50 Hz 纹波并彻底清除高频毛刺。"""
+    if cutoff_hz <= 0.0 or len(t_grid) < 16:
+        return delta
+    dt = float(np.median(np.diff(t_grid)))
+    if dt <= 0.0:
+        return delta
+    nyq = 0.5 / dt
+    if cutoff_hz >= 0.95 * nyq:
+        return delta
+    d_clean = median_filter(delta, size=5, mode="nearest")
+    sos = butter(4, cutoff_hz / nyq, btype="low", output="sos")
+    padlen = min(3 * (2 * sos.shape[0] + 1), len(d_clean) - 1)
+    d_filt = sosfiltfilt(sos, d_clean, padlen=padlen)
+    d_filt -= float(np.mean(d_filt))
+    return d_filt
 
 def _global_offset_aligned_fusion(
     delta_mat: np.ndarray,
@@ -596,6 +624,14 @@ def _global_offset_aligned_fusion(
         else:
             offsets[k] = _weighted_median(delta_mat[k, m], w_mat[k, m])
 
+    # 防线 2a：用各峰活跃帧中位权重替代逐帧瑞利涨落权重，杜绝 2 峰投票反复横跳
+    w_smooth = np.zeros_like(w_mat)
+    for k in range(n_peaks):
+        m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
+        if np.any(m):
+            w_smooth[k, m] = float(np.median(w_mat[k, m]))
+    w_mat = w_smooth
+
     # 防御：若全都被活跃比例过滤，则恢复全部非空峰
     if not np.any(peak_cons_w > 0):
         peak_cons_w[:] = 1.0
@@ -610,8 +646,15 @@ def _global_offset_aligned_fusion(
             w = eff_w[:, ti]
             m = np.isfinite(v) & (w > 0)
             n_active[ti] = int(np.sum(m))
-            if n_active[ti] > 0:
-                delta_cm[ti] = _weighted_median(v[m], w[m])
+            if n_active[ti] == 1:
+                delta_cm[ti] = float(v[m][0])
+            elif n_active[ti] >= 2:
+                med_v = _weighted_median(v[m], w[m])
+                # 防线 2b：在加权中位数附近做 Cauchy 软融合，消除硬切换阶跃
+                scale_d = 25.0 / max(f_ref_mid, 1.0)
+                rob_w = w[m] / (1.0 + ((v[m] - med_v) / scale_d) ** 2)
+                w_tot = float(np.sum(rob_w))
+                delta_cm[ti] = float(np.sum(rob_w * v[m]) / w_tot) if w_tot > 1e-18 else med_v
             elif ti > 0:
                 delta_cm[ti] = delta_cm[ti - 1]
 
@@ -727,6 +770,7 @@ def _stage2_global_single_peak_align(
         delta_total -= float(np.mean(delta_total))
 
         res_p98_hz = float(np.percentile(np.abs(delta_res), 98) * f_mid) if len(delta_res) > 0 else 0.0
+        delta_total = _lowpass_zero_phase_delta(t_fine, delta_total, cfg.fine_lowpass_hz)
         t_curr = t_fine
         delta_curr = delta_total
 
