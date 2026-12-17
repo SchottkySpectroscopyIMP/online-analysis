@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-offline_refine/field_tracker.py
-全自动“先寻迹、再修正”共模磁场晃动追踪模块（全局全单峰对齐版）：
+offline_refine/field_tracker.py (v3)
+全自动“先寻迹、再修正”共模磁场晃动追踪模块（抗瞬态邻峰/生灭残影加固版）：
   Stage 1: 全谱 ROI 联合 δ-空间互相关 + Viterbi 粗寻迹（免疫跳锁，剥离大晃动）
-  Stage 2: 自动全局搜集全部 valid==1 单峰（不漏单峰、绝不混入宽簇）->
-           短窗补零 FFT 抛物线精修 -> 活跃时段交替全局刻度对齐 -> 融合平均 dB/B(t)
-           （若极端高流强注入单峰不足 2 个，自动无缝回退到宽峰 ROI 互相关精追踪）
+  Stage 2: 全局搜集 valid==1 单峰 -> 短窗补零 FFT 抛物线精修 + 物理摆率/生灭边缘掩码 ->
+           局部二阶差分平滑度加权 + 帧级离群剔除 + 全局刻度对齐融合 ->
+           3 点 Hampel 去刺 + 75 Hz 零相位 Butterworth 低通
 """
 
 import inspect
@@ -17,7 +17,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import PchipInterpolator
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.signal import butter, resample_poly, sosfiltfilt, spectrogram
 
 
@@ -31,28 +31,32 @@ class FieldTrackConfig:
     coarse_smooth_weight: float = 0.025
     coarse_iters: int = 2
 
-    # 2. 全局单峰自动识别（基于单注入自身 sigma 分布自适应标定，不设数量上限）
-    single_sigma_upper_bound_hz: float = 150.0  # 用于估计单粒子典型峰宽的粗上界
-    single_sigma_rel_low: float = 0.50          # 纳入 [0.5, 1.5] * σ_single 内的全部单峰
+    # 2. 全局单峰自动识别（基于单注入自身 sigma 分布自适应标定）
+    single_sigma_upper_bound_hz: float = 150.0
+    single_sigma_rel_low: float = 0.50
     single_sigma_rel_high: float = 1.50
     single_sigma_abs_min_hz: float = 35.0
     single_sigma_abs_max_hz: float = 135.0
-    min_single_peaks_for_align: int = 2         # 少于 2 个单峰时自动回退到宽峰 ROI 互相关
+    min_single_peaks_for_align: int = 2
 
-    # 3. Stage 2a: 全单峰全局对齐精追踪（覆盖 50 Hz 电源工频纹波）
+    # 3. Stage 2a: 全单峰全局对齐精追踪（覆盖 50 Hz 电源工频纹波，防瞬态邻峰跳抓）
     bb_fs_target_hz: float = 4000.0
-    fine_win_ms: float = 12.0                   # 12 ms 窗 + 2 ms 步长，兼顾 50 Hz 纹波与频域锐度
+    fine_win_ms: float = 12.0
     fine_hop_ms: float = 2.0
-    fine_fft_n: int = 2048                      # 4000 / 2048 ≈ 1.95 Hz 网格 + 抛物线亚 Hz 精修
-    fine_search_init_hz: float = 260.0          # 首轮残余搜索半径
-    fine_search_polish_hz: float = 120.0        # 后续轮次收窄搜索半径防串扰
-    fine_frame_snr_min: float = 4.0             # 活跃帧信噪比门槛（自动掩码衰变/产生暗区）
-    global_align_inner_iters: int = 4           # 交替全局刻度对齐内循环轮数
-    fine_max_iters: int = 3                     # 外循环重居中最大轮数
-    fine_converge_hz: float = 5.0               # 残余峰值小于 5 Hz 即收敛
-    fine_frame_snr_min: float = 5.0             # 从 4.0 略收紧至 5.0，挡掉弱帧底噪尖刺
-    single_spike_reject_hz: float = 70.0        # 单峰 18 ms 局域滑动中值离群剔除阈值
-    fine_lowpass_hz: float = 80.0               # 严格零相位低通截止频率（保真 50 Hz 纹波，根除 >120 Hz 锯齿）
+    fine_fft_n: int = 2048
+    fine_search_init_hz: float = 150.0          # 首轮收窄至 150 Hz，避免抓取 150~250 Hz 外的未入表邻峰
+    fine_search_polish_hz: float = 75.0         # 精修轮收窄至 75 Hz，死锁目标主峰
+    fine_frame_snr_min: float = 5.0             # 活跃帧信噪比门槛
+    single_step_reject_hz: float = 60.0         # 单峰 2 ms 相邻帧最大物理步进，超限判跳抓
+    single_spike_reject_hz: float = 55.0        # 单峰 18 ms 局域滑动中值离群剔除阈值
+    edge_guard_frames: int = 3                  # 内部诞生/消失边缘屏蔽 3 帧 (6 ms) 防窗跨台阶畸变
+    local_smooth_win_pts: int = 41              # 82 ms 局部二阶差分平滑度评价窗
+    local_jitter_scale_hz: float = 18.0         # 局部加速度降权尺度
+    frame_outlier_reject_hz: float = 45.0       # 帧级离群硬剔除门槛 (n_active >= 3)
+    fine_lowpass_hz: float = 75.0               # 严格零相位低通截止频率（50 Hz 保真 >97%）
+    global_align_inner_iters: int = 4
+    fine_max_iters: int = 3
+    fine_converge_hz: float = 5.0
 
     # 4. Stage 2b: 极端无单峰时的宽峰 ROI 互相关兜底参数
     max_rois_fallback: int = 8
@@ -65,16 +69,16 @@ class FieldTrackConfig:
 
 @dataclass
 class FieldTrackResult:
-    mode: str                          # "global_single_align" | "viterbi_roi_fallback" | "none"
+    mode: str
     ref_indices: List[int]
     t_coarse: np.ndarray
-    delta_coarse: np.ndarray           # 零均值粗相对频漂 df/f
+    delta_coarse: np.ndarray
     t_fine: np.ndarray
-    delta_fine: np.ndarray             # 零均值最终相对频漂 df/f (即 δ_tilde(t))
-    n_ref_fine: np.ndarray             # 每个精追踪时刻的有效参考单峰数
-    f_ref_mid: float                   # 参考中心频率 (Hz)，仅用于 Hz 显示换算
-    drift_rms_hz: float                # 等效频漂 RMS (Hz)
-    drift_ptp_hz: float                # 等效频漂峰峰值 (Hz)
+    delta_fine: np.ndarray
+    n_ref_fine: np.ndarray
+    f_ref_mid: float
+    drift_rms_hz: float
+    drift_ptp_hz: float
     aligned_offsets_hz: dict = field(default_factory=dict)
 
 
@@ -198,11 +202,6 @@ def _parabolic_offset(y_m1: float, y_0: float, y_p1: float) -> float:
 
 
 def _select_all_valid_single_peaks(peaks: List[dict], cfg: FieldTrackConfig) -> List[int]:
-    """
-    全自动全局搜集所有 valid==1 的单离子峰（一个不落，不设数量上限）：
-    先在 sigma <= 150 Hz 的有效峰中估计本次注入的单粒子典型线宽 σ_single，
-    再纳入所有落在 [0.5, 1.5] * σ_single（并钳位在合理物理区间内）的有效峰。
-    """
     narrow_sigs = [
         float(p["sigma"])
         for p in peaks
@@ -228,7 +227,6 @@ def _group_peaks_into_rois(
     wf_snrs: np.ndarray,
     merge_gap_hz: float,
 ) -> List[dict]:
-    """将所有 valid==1 的可见峰按频率聚类为 ROI（用于 Stage 1 全局粗轨及无单峰兜底）。"""
     valid_items = []
     for i, p in enumerate(peaks):
         if int(p.get("valid", 1)) != 1:
@@ -297,7 +295,6 @@ def _viterbi_track(
     smooth_weight: float,
     max_jump_bins: int,
 ) -> np.ndarray:
-    """在全局 2D 相似度矩阵 score_mat(T, K) 上执行 Viterbi 动态规划寻迹。"""
     n_t, n_k = score_mat.shape
     if n_t == 0 or n_k == 0:
         return np.zeros(n_t, dtype=np.float64)
@@ -398,7 +395,6 @@ def _stage1_coarse_viterbi_track(
     rois: List[dict],
     cfg: FieldTrackConfig,
 ) -> np.ndarray:
-    """Stage 1: .npz 全谱联合互相关 + Viterbi 全局连续粗轨迹。"""
     n_t = psd_raw.shape[0]
     if not rois or n_t < 2:
         return np.zeros(n_t, dtype=np.float64)
@@ -516,6 +512,19 @@ def build_common_mode_psi(t_grid: np.ndarray, delta_grid: np.ndarray, n_samples:
     return 2.0 * np.pi * cumulative_trapezoid(delta_full, dx=1.0 / fs, initial=0.0)
 
 
+def _mask_internal_edges(df_res: np.ndarray, guard: int = 3) -> None:
+    """屏蔽内部诞生/消失跳变沿前后 guard 帧，避免 12 ms FFT 窗跨台阶导致频偏。"""
+    if guard <= 0 or len(df_res) < 2 * guard + 4:
+        return
+    fin = np.isfinite(df_res)
+    n = len(df_res)
+    edges = np.where(fin[1:] != fin[:-1])[0]
+    for e in edges:
+        lo = max(0, e - guard + 1)
+        hi = min(n, e + guard + 1)
+        df_res[lo:hi] = np.nan
+
+
 def _extract_single_peak_fine_series(
     z_bb: np.ndarray,
     fs_bb: float,
@@ -524,7 +533,7 @@ def _extract_single_peak_fine_series(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     对单个单离子基带波形做短窗补零 FFT + 抛物线精修，
-    返回 (t_centers, df_res_hz, frame_snr)，暗区/低 SNR 帧自动置 NaN。
+    并施加：1) 活跃帧 SNR 门槛；2) 2 ms 物理摆率跳抓剔除；3) 局域中值去刺；4) 生灭边缘保护。
     """
     win_n = max(16, int(round(cfg.fine_win_ms * 1e-3 * fs_bb)))
     hop_n = max(2, int(round(cfg.fine_hop_ms * 1e-3 * fs_bb)))
@@ -541,11 +550,9 @@ def _extract_single_peak_fine_series(
     df_fft = float(freqs_fft[1] - freqs_fft[0])
 
     search_idx = np.where(np.abs(freqs_fft) <= search_radius_hz)[0]
-    # 在通带内搜索区外测本底（用中位数天然免疫邻峰尖刺）
     bg_mask = (np.abs(freqs_fft) > search_radius_hz) & (np.abs(freqs_fft) <= 0.44 * fs_bb)
     bg_idx = np.where(bg_mask)[0]
 
-    # 向量化批量构造帧矩阵做一次性 FFT，大幅提速
     idx_mat = starts[:, None] + np.arange(win_n, dtype=np.int64)[None, :]
     segs = z_bb[idx_mat] * window[None, :]
     specs = np.abs(np.fft.fftshift(np.fft.fft(segs, n=n_fft, axis=1), axes=1)) ** 2
@@ -572,89 +579,174 @@ def _extract_single_peak_fine_series(
             off = _parabolic_offset(float(specs[i, k - 1]), float(specs[i, k]), float(specs[i, k + 1]))
         df_res[i] = float(freqs_fft[k]) + off * df_fft
 
-    # 防线 1：单峰时间连续性去毛刺（剔除孤立单帧噪声跳抓）
+    # 防线 1a：屏蔽内部诞生/消失边缘前后 6 ms
+    _mask_internal_edges(df_res, guard=cfg.edge_guard_frames)
+
+    # 防线 1b：2 ms 相邻帧物理摆率超限剔除 + 18 ms 局域中值去孤立跳刺
     valid_idx = np.where(np.isfinite(df_res))[0]
     if len(valid_idx) >= 7:
         win_m = min(9, len(valid_idx) if len(valid_idx) % 2 == 1 else len(valid_idx) - 1)
         med_local = median_filter(df_res[valid_idx], size=win_m, mode="nearest")
-        bad = np.abs(df_res[valid_idx] - med_local) > cfg.single_spike_reject_hz
-        df_res[valid_idx[bad]] = np.nan
+        bad_spike = np.abs(df_res[valid_idx] - med_local) > cfg.single_spike_reject_hz
+        df_res[valid_idx[bad_spike]] = np.nan
+
+        # 检查连续有效帧之间的超物理跳变
+        fin = np.isfinite(df_res)
+        if np.sum(fin) >= 3:
+            dv = np.abs(np.diff(df_res))
+            big_jump = np.where(fin[1:] & fin[:-1] & (dv > cfg.single_step_reject_hz))[0]
+            for bj in big_jump:
+                # 跳变点前后各 1 帧置 NaN，避免假阶跃进入融合
+                df_res[bj : min(len(df_res), bj + 2)] = np.nan
 
     return t_centers, df_res, snr_arr
 
 
-def _lowpass_zero_phase_delta(t_grid: np.ndarray, delta: np.ndarray, cutoff_hz: float) -> np.ndarray:
-    """对追踪出的相对频漂 δ(t) 做 5 点去刺 + 4 阶零相位低通，保真 50 Hz 纹波并彻底清除高频毛刺。"""
-    if cutoff_hz <= 0.0 or len(t_grid) < 16:
+def _compute_local_smooth_weights(
+    delta_mat: np.ndarray,
+    f_ref_mid: float,
+    win_pts: int = 41,
+    jitter_scale_hz: float = 18.0,
+) -> np.ndarray:
+    """
+    防线 2：基于 82 ms 滑动窗二阶差分加速度 RMS 评估每颗参考峰的局部平滑度。
+    正常 50 Hz 纹波的二阶差分极小 (~11 Hz)，而未入表邻峰横跳或剧烈拍频的二阶差分高达 70~150 Hz，
+    会被精准压低局部时段权重，绝不污染全局共模曲线。
+    """
+    n_peaks, n_t = delta_mat.shape
+    w_sm = np.ones((n_peaks, n_t), dtype=np.float64)
+    win_use = max(7, min(win_pts, n_t))
+    for k in range(n_peaks):
+        v = delta_mat[k] * f_ref_mid
+        fin = np.isfinite(v)
+        if int(np.sum(fin)) < 7:
+            continue
+        d2 = np.zeros(n_t, dtype=np.float64)
+        ok2 = fin[2:] & fin[1:-1] & fin[:-2]
+        d2[1:-1] = np.where(ok2, np.abs(v[2:] - 2.0 * v[1:-1] + v[:-2]), 0.0)
+        # 用有效计数归一化，避免 NaN 暗区稀释加速度估计
+        ok_f = np.zeros(n_t, dtype=np.float64)
+        ok_f[1:-1] = ok2.astype(np.float64)
+        num = uniform_filter1d(d2 ** 2, size=win_use, mode="nearest")
+        den = np.maximum(uniform_filter1d(ok_f, size=win_use, mode="nearest"), 0.15)
+        local_acc = np.sqrt(num / den)
+        w_sm[k] = 1.0 / (1.0 + (np.maximum(local_acc - 18.0, 0.0) / max(jitter_scale_hz, 1.0)) ** 4)
+    return w_sm
+
+
+def _hampel_and_lowpass_delta(
+    t_grid: np.ndarray,
+    delta: np.ndarray,
+    f_ref_mid: float,
+    cutoff_hz: float = 75.0,
+    spike_hz: float = 35.0,
+) -> np.ndarray:
+    """
+    防线 4：3 点 Hampel 去孤立尖刺（不削平 50 Hz 波峰）+ 4 阶零相位 Butterworth 低通。
+    """
+    if len(t_grid) < 16:
         return delta
+    d_clean = delta.copy()
+    med3 = median_filter(d_clean, size=3, mode="nearest")
+    is_spike = np.abs(d_clean - med3) * f_ref_mid > spike_hz
+    d_clean[is_spike] = med3[is_spike]
+
+    if cutoff_hz <= 0.0:
+        d_clean -= float(np.mean(d_clean))
+        return d_clean
+
     dt = float(np.median(np.diff(t_grid)))
     if dt <= 0.0:
-        return delta
+        return d_clean
     nyq = 0.5 / dt
     if cutoff_hz >= 0.95 * nyq:
-        return delta
-    d_clean = median_filter(delta, size=5, mode="nearest")
+        d_clean -= float(np.mean(d_clean))
+        return d_clean
+
     sos = butter(4, cutoff_hz / nyq, btype="low", output="sos")
     padlen = min(3 * (2 * sos.shape[0] + 1), len(d_clean) - 1)
     d_filt = sosfiltfilt(sos, d_clean, padlen=padlen)
     d_filt -= float(np.mean(d_filt))
     return d_filt
 
+
 def _global_offset_aligned_fusion(
     delta_mat: np.ndarray,
     w_mat: np.ndarray,
     f_ref_mid: float,
-    n_inner_iters: int = 4,
+    cfg: FieldTrackConfig,
     cons_scale_hz: float = 8.0,
     cons_reject_hz: float = 25.0,
     min_active_ratio: float = 0.08,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    全局刻度对齐 + 残差一致性自适应重加权融合：
-    自动对极弱噪峰与个体非共模慢漂峰降权/剔除，确保仅严格共模的单峰驱动最终 dB/B(t)。
+    全局刻度对齐 + 平稳峰权重 + 局部二阶差分平滑度加权 + 帧级离群硬剔除融合。
     """
     n_peaks, n_t = delta_mat.shape
     offsets = np.zeros(n_peaks, dtype=np.float64)
     peak_cons_w = np.ones(n_peaks, dtype=np.float64)
 
+    # 平稳峰权重：用各峰活跃帧中位权重替代逐帧瑞利涨落，杜绝 2 峰投票反复横跳
+    w_base = np.zeros_like(w_mat)
     for k in range(n_peaks):
         m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
         if np.sum(m) < max(3, int(min_active_ratio * n_t)):
             peak_cons_w[k] = 0.0
         else:
             offsets[k] = _weighted_median(delta_mat[k, m], w_mat[k, m])
+            w_base[k, m] = float(np.median(w_mat[k, m]))
 
-    # 防线 2a：用各峰活跃帧中位权重替代逐帧瑞利涨落权重，杜绝 2 峰投票反复横跳
-    w_smooth = np.zeros_like(w_mat)
-    for k in range(n_peaks):
-        m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
-        if np.any(m):
-            w_smooth[k, m] = float(np.median(w_mat[k, m]))
-    w_mat = w_smooth
-
-    # 防御：若全都被活跃比例过滤，则恢复全部非空峰
     if not np.any(peak_cons_w > 0):
         peak_cons_w[:] = 1.0
+        for k in range(n_peaks):
+            m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
+            if np.any(m):
+                w_base[k, m] = float(np.median(w_mat[k, m]))
+
+    # 局部平滑度权重（82 ms 二阶差分）
+    w_local_sm = _compute_local_smooth_weights(
+        delta_mat,
+        f_ref_mid=f_ref_mid,
+        win_pts=cfg.local_smooth_win_pts,
+        jitter_scale_hz=cfg.local_jitter_scale_hz,
+    )
 
     delta_cm = np.zeros(n_t, dtype=np.float64)
     n_active = np.zeros(n_t, dtype=np.int32)
+    reject_d = cfg.frame_outlier_reject_hz / max(f_ref_mid, 1.0)
+    agree_d = 30.0 / max(f_ref_mid, 1.0)
 
-    for it in range(max(1, n_inner_iters)):
-        eff_w = w_mat * peak_cons_w[:, None]
+    for it in range(max(1, cfg.global_align_inner_iters)):
+        eff_w = w_base * w_local_sm * peak_cons_w[:, None]
         for ti in range(n_t):
             v = delta_mat[:, ti] - offsets
             w = eff_w[:, ti]
-            m = np.isfinite(v) & (w > 0)
-            n_active[ti] = int(np.sum(m))
-            if n_active[ti] == 1:
+            m = np.isfinite(v) & (w > 1e-9)
+            n_act = int(np.sum(m))
+            n_active[ti] = n_act
+
+            if n_act == 1:
                 delta_cm[ti] = float(v[m][0])
-            elif n_active[ti] >= 2:
-                med_v = _weighted_median(v[m], w[m])
-                # 防线 2b：在加权中位数附近做 Cauchy 软融合，消除硬切换阶跃
-                scale_d = 25.0 / max(f_ref_mid, 1.0)
-                rob_w = w[m] / (1.0 + ((v[m] - med_v) / scale_d) ** 2)
-                w_tot = float(np.sum(rob_w))
-                delta_cm[ti] = float(np.sum(rob_w * v[m]) / w_tot) if w_tot > 1e-18 else med_v
+            elif n_act == 2:
+                vm, wm = v[m], w[m]
+                # 两峰一致 (<=30 Hz) 时按平滑度加权平均；分歧较大时锁向更平滑/权重更高的一颗，不做折中平均
+                if abs(float(vm[0] - vm[1])) <= agree_d:
+                    delta_cm[ti] = float(np.sum(wm * vm) / np.sum(wm))
+                else:
+                    delta_cm[ti] = float(vm[int(np.argmax(wm))])
+            elif n_act >= 3:
+                vm, wm = v[m], w[m]
+                med_v = _weighted_median(vm, wm)
+                # 防线 3：帧级离群硬剔除，挡掉局部 1 秒跳抓峰
+                inlier = np.abs(vm - med_v) <= reject_d
+                if int(np.sum(inlier)) >= 2:
+                    vi, wi = vm[inlier], wm[inlier]
+                    scale_d = 12.0 / max(f_ref_mid, 1.0)
+                    rw = wi / (1.0 + ((vi - med_v) / scale_d) ** 2)
+                    w_tot = float(np.sum(rw))
+                    delta_cm[ti] = float(np.sum(rw * vi) / w_tot) if w_tot > 1e-18 else med_v
+                else:
+                    delta_cm[ti] = med_v
             elif ti > 0:
                 delta_cm[ti] = delta_cm[ti - 1]
 
@@ -663,30 +755,25 @@ def _global_offset_aligned_fusion(
             delta_cm[: valid_t[0]] = delta_cm[valid_t[0]]
         delta_cm -= float(np.mean(delta_cm))
 
-        # 更新各峰常数偏置，并从第 2 轮起计算各峰相对全局曲线的残差一致性权重
         res_mad_hz = np.full(n_peaks, np.inf, dtype=np.float64)
         for k in range(n_peaks):
-            m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
+            m = np.isfinite(delta_mat[k]) & (w_base[k] > 0)
             if not np.any(m):
                 continue
             diff = delta_mat[k, m] - delta_cm[m]
-            offsets[k] = _weighted_median(diff, w_mat[k, m])
+            offsets[k] = _weighted_median(diff, w_base[k, m] * w_local_sm[k, m])
             res_hz = np.abs(diff - offsets[k]) * f_ref_mid
             res_mad_hz[k] = float(np.median(res_hz) * 1.4826)
 
-        if it >= 0 and np.sum(np.isfinite(res_mad_hz)) >= 3:
+        if np.sum(np.isfinite(res_mad_hz)) >= 3:
             new_w = 1.0 / (1.0 + (res_mad_hz / cons_scale_hz) ** 2)
             new_w = np.where(res_mad_hz > cons_reject_hz, 0.0, new_w)
             new_w = np.where(np.isfinite(res_mad_hz), new_w, 0.0)
-            # 至少保留残差最小的 2 个峰，避免极端工况权重全归零
             if np.sum(new_w > 0.05) >= 2:
                 peak_cons_w = new_w
 
-    if n_t >= 5:
-        delta_cm = median_filter(delta_cm, size=3, mode="nearest")
-        delta_cm -= float(np.mean(delta_cm))
+    return delta_cm, offsets, n_active
 
-    return delta_cm, offsets, n_active 
 
 def _stage2_global_single_peak_align(
     iq_data: np.ndarray,
@@ -700,10 +787,6 @@ def _stage2_global_single_peak_align(
     delta_init: np.ndarray,
     cfg: FieldTrackConfig,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-    """
-    Stage 2a: 全局使用全部有效单峰，先逐单峰独立提取残余频漂，再做全局刻度对齐融合，
-    迭代重居中直至残余收敛到 < 5 Hz。
-    """
     t_curr = t_init.copy()
     delta_curr = delta_init.copy()
     t_fine = t_curr
@@ -720,12 +803,9 @@ def _stage2_global_single_peak_align(
 
         for p_idx in single_indices:
             f0 = float(peaks[p_idx]["peak_pos"])
-            # 沿上一轮已对齐的刻度基准 f0 + offset 下变频，让每条单峰精确居于 0 Hz
             f_track = f0 + cum_offsets_hz[p_idx]
             bb_freq = f_track - rf_center_freq
-
-            # 防邻峰串扰：搜索半径严格不超过最近可见邻峰距的 40%
-            safe_search = min(base_search_hz, max(60.0, 0.40 * float(nn_gaps[p_idx])))
+            safe_search = min(base_search_hz, max(55.0, 0.40 * float(nn_gaps[p_idx])))
 
             z_bb, fs_bb = demodulate_and_decimate_zero_phase(
                 iq_data=iq_data,
@@ -739,7 +819,6 @@ def _stage2_global_single_peak_align(
             if t_ref is None:
                 t_ref = t_c
 
-            # 统一长度（理论上同一 fs_bb 长度完全一致，防御性对齐）
             if len(t_c) != len(t_ref):
                 idx_m = np.clip(np.searchsorted(t_c, t_ref), 0, len(t_c) - 1)
                 df_res = df_res[idx_m]
@@ -755,11 +834,10 @@ def _stage2_global_single_peak_align(
         delta_res, offsets_res, n_active = _global_offset_aligned_fusion(
             delta_mat=delta_mat,
             w_mat=w_mat,
-            n_inner_iters=cfg.global_align_inner_iters,
-            f_ref_mid = f_mid, 
+            f_ref_mid=f_mid,
+            cfg=cfg,
         )
 
-        # 累积更新每个单峰相对全局磁场基准的精确常数偏置
         for k, p_idx in enumerate(single_indices):
             f_track = float(peaks[p_idx]["peak_pos"]) + cum_offsets_hz[p_idx]
             cum_offsets_hz[p_idx] += float(offsets_res[k] * f_track)
@@ -767,10 +845,11 @@ def _stage2_global_single_peak_align(
         interp_base = PchipInterpolator(t_curr, delta_curr, extrapolate=True)
         delta_base_on_fine = interp_base(np.clip(t_fine, float(t_curr[0]), float(t_curr[-1])))
         delta_total = delta_base_on_fine + delta_res
-        delta_total -= float(np.mean(delta_total))
+        delta_total = _hampel_and_lowpass_delta(
+            t_fine, delta_total, f_ref_mid=f_mid, cutoff_hz=cfg.fine_lowpass_hz
+        )
 
         res_p98_hz = float(np.percentile(np.abs(delta_res), 98) * f_mid) if len(delta_res) > 0 else 0.0
-        delta_total = _lowpass_zero_phase_delta(t_fine, delta_total, cfg.fine_lowpass_hz)
         t_curr = t_fine
         delta_curr = delta_total
 
@@ -790,7 +869,6 @@ def _stage2_roi_xcorr_fallback(
     delta_init: np.ndarray,
     cfg: FieldTrackConfig,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Stage 2b（兜底）：极端高流强无单离子峰时，用宽峰 ROI 互相关 + Viterbi 精追踪。"""
     t_curr = t_init.copy()
     delta_curr = delta_init.copy()
 
@@ -882,7 +960,9 @@ def _stage2_roi_xcorr_fallback(
         )
         interp_base = PchipInterpolator(t_curr, delta_curr, extrapolate=True)
         delta_total = interp_base(np.clip(t_fine, float(t_curr[0]), float(t_curr[-1]))) + delta_res
-        delta_total -= float(np.mean(delta_total))
+        delta_total = _hampel_and_lowpass_delta(
+            t_fine, delta_total, f_ref_mid=f_mid, cutoff_hz=cfg.fine_lowpass_hz
+        )
         t_curr, delta_curr = t_fine, delta_total
 
     return t_curr, delta_curr, np.full(len(t_curr), n_rois_used, dtype=np.int32)
@@ -900,7 +980,6 @@ def track_injection_field_drift(
     rf_center_freq: float,
     cfg: Optional[FieldTrackConfig] = None,
 ) -> FieldTrackResult:
-    """端到端执行：Stage 1 (.npz 全局粗轨) -> Stage 2 (全单峰全局刻度对齐精追踪 / 宽峰兜底)。"""
     if cfg is None:
         cfg = FieldTrackConfig()
 
@@ -924,7 +1003,6 @@ def track_injection_field_drift(
             drift_ptp_hz=0.0,
         )
 
-    # Stage 1: .npz 全谱联合互相关 + Viterbi 粗轨
     delta_coarse = _stage1_coarse_viterbi_track(
         freqs=freqs,
         times_center=t_coarse_center,
@@ -934,7 +1012,6 @@ def track_injection_field_drift(
         cfg=cfg,
     )
 
-    # Stage 2: 全局自动搜集全部 valid==1 单峰，执行全局刻度对齐精追踪
     single_indices = _select_all_valid_single_peaks(peaks, cfg)
     nn_gaps = compute_nearest_neighbor_gaps(peaks)
 
@@ -966,7 +1043,6 @@ def track_injection_field_drift(
             aligned_offsets_hz=offsets_hz,
         )
 
-    # 极端无单峰兜底：回退到宽峰 ROI 互相关 + Viterbi
     rois_fb = rois[: cfg.max_rois_fallback]
     t_fine, delta_fine, n_f = _stage2_roi_xcorr_fallback(
         iq_data=iq_data,
