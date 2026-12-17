@@ -44,16 +44,16 @@ class FieldTrackConfig:
     fine_win_ms: float = 12.0
     fine_hop_ms: float = 2.0
     fine_fft_n: int = 2048
-    fine_search_init_hz: float = 150.0          # 首轮收窄至 150 Hz，避免抓取 150~250 Hz 外的未入表邻峰
-    fine_search_polish_hz: float = 75.0         # 精修轮收窄至 75 Hz，死锁目标主峰
+    fine_search_init_hz: float = 220.0          # 足够容纳 Stage 1 残余大摆动
+    fine_search_polish_hz: float = 110.0        # 不截断正常残余，仍挡住 150~250 Hz 邻峰 
     fine_frame_snr_min: float = 5.0             # 活跃帧信噪比门槛
-    single_step_reject_hz: float = 60.0         # 单峰 2 ms 相邻帧最大物理步进，超限判跳抓
+    single_step_reject_hz: float = 110.0        # 高于 50 Hz 最大斜率(~75 Hz)，低于邻峰跳抓(150+ Hz)
     single_spike_reject_hz: float = 55.0        # 单峰 18 ms 局域滑动中值离群剔除阈值
     edge_guard_frames: int = 3                  # 内部诞生/消失边缘屏蔽 3 帧 (6 ms) 防窗跨台阶畸变
     local_smooth_win_pts: int = 41              # 82 ms 局部二阶差分平滑度评价窗
-    local_jitter_scale_hz: float = 18.0         # 局部加速度降权尺度
+    local_jitter_scale_hz: float = 30.0         # 局部加速度降权尺度
     frame_outlier_reject_hz: float = 45.0       # 帧级离群硬剔除门槛 (n_active >= 3)
-    fine_lowpass_hz: float = 75.0               # 严格零相位低通截止频率（50 Hz 保真 >97%）
+    fine_lowpass_hz: float = 85.0               # 严格零相位低通截止频率（50 Hz 保真 >98.5%）
     global_align_inner_iters: int = 4
     fine_max_iters: int = 3
     fine_converge_hz: float = 5.0
@@ -629,8 +629,8 @@ def _compute_local_smooth_weights(
         ok_f[1:-1] = ok2.astype(np.float64)
         num = uniform_filter1d(d2 ** 2, size=win_use, mode="nearest")
         den = np.maximum(uniform_filter1d(ok_f, size=win_use, mode="nearest"), 0.15)
-        local_acc = np.sqrt(num / den)
-        w_sm[k] = 1.0 / (1.0 + (np.maximum(local_acc - 18.0, 0.0) / max(jitter_scale_hz, 1.0)) ** 4)
+        local_acc = np.sqrt(np.maximum(num, 0.0) / den)
+        w_sm[k] = 1.0 / (1.0 + (np.maximum(local_acc - 38.0, 0.0) / max(jitter_scale_hz, 1.0)) ** 4)
     return w_sm
 
 
@@ -728,12 +728,7 @@ def _global_offset_aligned_fusion(
             if n_act == 1:
                 delta_cm[ti] = float(v[m][0])
             elif n_act == 2:
-                vm, wm = v[m], w[m]
-                # 两峰一致 (<=30 Hz) 时按平滑度加权平均；分歧较大时锁向更平滑/权重更高的一颗，不做折中平均
-                if abs(float(vm[0] - vm[1])) <= agree_d:
-                    delta_cm[ti] = float(np.sum(wm * vm) / np.sum(wm))
-                else:
-                    delta_cm[ti] = float(vm[int(np.argmax(wm))])
+                delta_cm[ti] = _weighted_median(v[m], w[m])
             elif n_act >= 3:
                 vm, wm = v[m], w[m]
                 med_v = _weighted_median(vm, wm)
