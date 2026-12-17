@@ -46,7 +46,7 @@ python -m offline_refine.run_refine \
 	--workers 2
 ```
 
-## Diagose
+## Diagnose
 
 1. Test results of specified .csv file
 ```Powershell
@@ -56,4 +56,16 @@ python -m offline_refine.plot_wide_window_compare \
 	--save-wide-npz \
 	--pdf <output .pdf for total>
 	--workers 4
+```
+
+2. Test difference between ion peaks within one shot according to the specified .csv file.
+```Powershell
+# 1. for only one shot
+python offline_refine/analyze_raw_df_demo.py \
+	--wide-npz <*_wide.npz (generate from the dignose step 1) path>
+	--out-dir OUTPUT_DIR
+# 2. for total 
+python offline_refine/analyze_raw_df_demo.py \
+	--wide-dir <DIR of *_wide.npz (generate from the dignose step 1) files>
+	--out-dir OUTPUT_DIR
 ```
