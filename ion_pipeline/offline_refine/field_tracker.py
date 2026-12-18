@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-offline_refine/field_tracker.py (v3)
-全自动“先寻迹、再修正”共模磁场晃动追踪模块（抗瞬态邻峰/生灭残影加固版）：
+offline_refine/field_tracker.py (v5 - Plan A Adaptive Co-Spectrum Edition)
+全自动“先寻迹、再修正”共模磁场晃动追踪模块（单注入同相共谱自适应多频带版）：
   Stage 1: 全谱 ROI 联合 δ-空间互相关 + Viterbi 粗寻迹（免疫跳锁，剥离大晃动）
-  Stage 2: 全局搜集 valid==1 单峰 -> 短窗补零 FFT 抛物线精修 + 物理摆率/生灭边缘掩码 ->
-           局部二阶差分平滑度加权 + 帧级离群剔除 + 全局刻度对齐融合 ->
-           3 点 Hampel 去刺 + 75 Hz 零相位 Butterworth 低通
+  Stage 2: 全局搜集 valid==1 单峰 -> 短窗补零 FFT 抛物线精修 + 物理摆率/生灭边缘保护 ->
+           平稳权重 + 局部二阶差分平滑度加权 + 帧级离群剔除融合 ->
+           单注入同相共谱 Re{S_ij(f)} 自动发现真实共模频段 ->
+           镜像延拓 + 余弦平滑过渡零相位多频带频域滤波，并输出完整处理审计记录。
 """
 
 import inspect
@@ -18,7 +19,7 @@ import numpy as np
 from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import median_filter, uniform_filter1d
-from scipy.signal import butter, resample_poly, sosfiltfilt, spectrogram
+from scipy.signal import csd, resample_poly, spectrogram, welch
 
 
 @dataclass
@@ -39,26 +40,35 @@ class FieldTrackConfig:
     single_sigma_abs_max_hz: float = 135.0
     min_single_peaks_for_align: int = 2
 
-    # 3. Stage 2a: 全单峰全局对齐精追踪（覆盖 50 Hz 电源工频纹波，防瞬态邻峰跳抓）
+    # 3. Stage 2a: 全单峰全局对齐精追踪（兼顾 50 Hz 陡坡保真与防邻峰跳抓）
     bb_fs_target_hz: float = 4000.0
     fine_win_ms: float = 12.0
     fine_hop_ms: float = 2.0
     fine_fft_n: int = 2048
-    fine_search_init_hz: float = 150.0          # 首轮收窄至 150 Hz，避免抓取 150~250 Hz 外的未入表邻峰
-    fine_search_polish_hz: float = 75.0         # 精修轮收窄至 75 Hz，死锁目标主峰
-    fine_frame_snr_min: float = 5.0             # 活跃帧信噪比门槛
-    single_step_reject_hz: float = 60.0         # 单峰 2 ms 相邻帧最大物理步进，超限判跳抓
-    single_spike_reject_hz: float = 55.0        # 单峰 18 ms 局域滑动中值离群剔除阈值
-    edge_guard_frames: int = 3                  # 内部诞生/消失边缘屏蔽 3 帧 (6 ms) 防窗跨台阶畸变
+    fine_search_init_hz: float = 180.0
+    fine_search_polish_hz: float = 95.0
+    fine_frame_snr_min: float = 4.5
+    single_step_reject_hz: float = 110.0        # 高于 50 Hz 最大 2ms 斜率 (~75 Hz)，拦截邻峰瞬移
+    single_spike_reject_hz: float = 65.0
+    edge_guard_frames: int = 2                  # 内部诞生/消失边缘屏蔽 2 帧 (4 ms)
     local_smooth_win_pts: int = 41              # 82 ms 局部二阶差分平滑度评价窗
-    local_jitter_scale_hz: float = 18.0         # 局部加速度降权尺度
+    local_acc_exempt_hz: float = 35.0           # 豁免正常 50 Hz 纹波加速度 (~28-33 Hz)
+    local_jitter_scale_hz: float = 28.0
     frame_outlier_reject_hz: float = 45.0       # 帧级离群硬剔除门槛 (n_active >= 3)
-    fine_lowpass_hz: float = 75.0               # 严格零相位低通截止频率（50 Hz 保真 >97%）
     global_align_inner_iters: int = 4
     fine_max_iters: int = 3
     fine_converge_hz: float = 5.0
 
-    # 4. Stage 2b: 极端无单峰时的宽峰 ROI 互相关兜底参数
+    # 4. 方案 A: 单注入自适应同相共谱定频带 + 零相位多频带频域滤波参数
+    cospec_min_overlap_s: float = 1.0           # 双峰同相共谱所需的最小重叠时长 (s)
+    cospec_base_low_hz: float = 8.0             # 始终保底保留极低频慢漂基底 [0, base_low_hz]
+    cospec_max_pass_hz: float = 120.0           # 允许自动发现的最高物理频率上界 (Hz)
+    cospec_guard_hz: float = 3.0                # 自动检出频段两端扩充保护带 (Hz)
+    cospec_taper_hz: float = 2.0                # 频域余弦过渡带宽 (Hz)
+    cospec_snr_thresh: float = 4.5              # 高频底噪以上的显著性门限 (sigma)
+    hampel_spike_hz: float = 45.0               # 3 点 Hampel 孤立尖刺替换阈值
+
+    # 5. Stage 2b: 极端无单峰时的宽峰 ROI 互相关兜底参数
     max_rois_fallback: int = 8
     roi_max_half_span_hz: float = 2000.0
     fallback_max_res_hz: float = 350.0
@@ -80,6 +90,14 @@ class FieldTrackResult:
     drift_rms_hz: float
     drift_ptp_hz: float
     aligned_offsets_hz: dict = field(default_factory=dict)
+    # 方案 A 自适应滤波审计字段
+    filter_mode: str = "none"
+    filter_bands_hz: str = ""
+    cm_noise_ratio: float = np.nan
+
+
+def _format_bands(bands: List[Tuple[float, float]]) -> str:
+    return ";".join(f"{lo:.1f}-{hi:.1f}" for lo, hi in bands)
 
 
 def check_raw_data_exists(parsed, data_dir: str, prefix: str) -> None:
@@ -512,8 +530,8 @@ def build_common_mode_psi(t_grid: np.ndarray, delta_grid: np.ndarray, n_samples:
     return 2.0 * np.pi * cumulative_trapezoid(delta_full, dx=1.0 / fs, initial=0.0)
 
 
-def _mask_internal_edges(df_res: np.ndarray, guard: int = 3) -> None:
-    """屏蔽内部诞生/消失跳变沿前后 guard 帧，避免 12 ms FFT 窗跨台阶导致频偏。"""
+def _mask_internal_edges(df_res: np.ndarray, guard: int = 2) -> None:
+    """屏蔽内部诞生/消失跳变沿前后 guard 帧，避免 12 ms FFT 窗跨台阶畸变。"""
     if guard <= 0 or len(df_res) < 2 * guard + 4:
         return
     fin = np.isfinite(df_res)
@@ -533,7 +551,7 @@ def _extract_single_peak_fine_series(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     对单个单离子基带波形做短窗补零 FFT + 抛物线精修，
-    并施加：1) 活跃帧 SNR 门槛；2) 2 ms 物理摆率跳抓剔除；3) 局域中值去刺；4) 生灭边缘保护。
+    并施加：活跃帧 SNR 门槛、生灭边缘保护、局域去刺与物理摆率保护（不误杀 50 Hz 陡坡）。
     """
     win_n = max(16, int(round(cfg.fine_win_ms * 1e-3 * fs_bb)))
     hop_n = max(2, int(round(cfg.fine_hop_ms * 1e-3 * fs_bb)))
@@ -579,10 +597,8 @@ def _extract_single_peak_fine_series(
             off = _parabolic_offset(float(specs[i, k - 1]), float(specs[i, k]), float(specs[i, k + 1]))
         df_res[i] = float(freqs_fft[k]) + off * df_fft
 
-    # 防线 1a：屏蔽内部诞生/消失边缘前后 6 ms
     _mask_internal_edges(df_res, guard=cfg.edge_guard_frames)
 
-    # 防线 1b：2 ms 相邻帧物理摆率超限剔除 + 18 ms 局域中值去孤立跳刺
     valid_idx = np.where(np.isfinite(df_res))[0]
     if len(valid_idx) >= 7:
         win_m = min(9, len(valid_idx) if len(valid_idx) % 2 == 1 else len(valid_idx) - 1)
@@ -590,13 +606,11 @@ def _extract_single_peak_fine_series(
         bad_spike = np.abs(df_res[valid_idx] - med_local) > cfg.single_spike_reject_hz
         df_res[valid_idx[bad_spike]] = np.nan
 
-        # 检查连续有效帧之间的超物理跳变
         fin = np.isfinite(df_res)
         if np.sum(fin) >= 3:
             dv = np.abs(np.diff(df_res))
             big_jump = np.where(fin[1:] & fin[:-1] & (dv > cfg.single_step_reject_hz))[0]
             for bj in big_jump:
-                # 跳变点前后各 1 帧置 NaN，避免假阶跃进入融合
                 df_res[bj : min(len(df_res), bj + 2)] = np.nan
 
     return t_centers, df_res, snr_arr
@@ -606,12 +620,12 @@ def _compute_local_smooth_weights(
     delta_mat: np.ndarray,
     f_ref_mid: float,
     win_pts: int = 41,
-    jitter_scale_hz: float = 18.0,
+    exempt_hz: float = 35.0,
+    jitter_scale_hz: float = 28.0,
 ) -> np.ndarray:
     """
-    防线 2：基于 82 ms 滑动窗二阶差分加速度 RMS 评估每颗参考峰的局部平滑度。
-    正常 50 Hz 纹波的二阶差分极小 (~11 Hz)，而未入表邻峰横跳或剧烈拍频的二阶差分高达 70~150 Hz，
-    会被精准压低局部时段权重，绝不污染全局共模曲线。
+    基于 82 ms 滑动窗二阶差分加速度 RMS 评估每颗参考峰的局部平滑度。
+    exempt_hz=35.0 确保正常 50 Hz 强纹波 (RMS_d2 <= 33 Hz) 权重恒为 1.0，仅压低邻峰横跳时段。
     """
     n_peaks, n_t = delta_mat.shape
     w_sm = np.ones((n_peaks, n_t), dtype=np.float64)
@@ -624,50 +638,184 @@ def _compute_local_smooth_weights(
         d2 = np.zeros(n_t, dtype=np.float64)
         ok2 = fin[2:] & fin[1:-1] & fin[:-2]
         d2[1:-1] = np.where(ok2, np.abs(v[2:] - 2.0 * v[1:-1] + v[:-2]), 0.0)
-        # 用有效计数归一化，避免 NaN 暗区稀释加速度估计
         ok_f = np.zeros(n_t, dtype=np.float64)
         ok_f[1:-1] = ok2.astype(np.float64)
         num = uniform_filter1d(d2 ** 2, size=win_use, mode="nearest")
         den = np.maximum(uniform_filter1d(ok_f, size=win_use, mode="nearest"), 0.15)
-        local_acc = np.sqrt(num / den)
-        w_sm[k] = 1.0 / (1.0 + (np.maximum(local_acc - 18.0, 0.0) / max(jitter_scale_hz, 1.0)) ** 4)
+        local_acc = np.sqrt(np.maximum(num, 0.0) / den)
+        w_sm[k] = 1.0 / (1.0 + (np.maximum(local_acc - exempt_hz, 0.0) / max(jitter_scale_hz, 1.0)) ** 4)
     return w_sm
 
 
-def _hampel_and_lowpass_delta(
+def _discover_adaptive_passbands(
+    t_grid: np.ndarray,
+    delta_total_mat: np.ndarray,
+    f_ref_mid: float,
+    cfg: FieldTrackConfig,
+) -> Tuple[List[Tuple[float, float]], str]:
+    """
+    方案 A：在单次注入内部，基于多参考单峰总轨迹的同相共谱 Re{S_ij(f)} 自动发现真实共模频段。
+    若双峰重叠时长不足 cospec_min_overlap_s，则自动回退至最长存活单峰的 Welch 功率谱选带。
+    """
+    n_peaks, n_t = delta_total_mat.shape
+    dt = float(np.median(np.diff(t_grid))) if len(t_grid) > 1 else 0.002
+    fs = 1.0 / max(dt, 1e-6)
+    nyq = 0.5 * fs
+    f_cap = min(cfg.cospec_max_pass_hz, 0.45 * fs)
+    hz_mat = delta_total_mat * f_ref_mid
+
+    min_pts = max(64, int(round(cfg.cospec_min_overlap_s * fs)))
+    nperseg_target = min(512, max(128, int(round(0.8 * fs))))
+    cospec_list = []
+    f_common = None
+
+    for i in range(n_peaks):
+        for j in range(i + 1, n_peaks):
+            both = np.isfinite(hz_mat[i]) & np.isfinite(hz_mat[j])
+            if int(np.sum(both)) < min_pts:
+                continue
+            idx_b = np.where(both)[0]
+            i0, i1 = int(idx_b[0]), int(idx_b[-1]) + 1
+            seg_len = i1 - i0
+            if seg_len < min_pts or (int(np.sum(both)) / float(seg_len)) < 0.6:
+                continue
+            x = np.interp(np.arange(i0, i1), idx_b, hz_mat[i, idx_b])
+            y = np.interp(np.arange(i0, i1), idx_b, hz_mat[j, idx_b])
+            x -= float(np.mean(x))
+            y -= float(np.mean(y))
+            nper = min(nperseg_target, seg_len)
+            f_w, pxy = csd(
+                x, y, fs=fs, window="hann", nperseg=nper, noverlap=nper // 2, nfft=max(1024, nper * 2)
+            )
+            co = np.maximum(np.real(pxy), 0.0)
+            if f_common is None:
+                f_common = f_w
+                cospec_list.append(co)
+            else:
+                cospec_list.append(np.interp(f_common, f_w, co))
+
+    if len(cospec_list) >= 1 and f_common is not None:
+        spec_ref = np.median(np.vstack(cospec_list), axis=0)
+        filter_mode = "co_spectrum_auto"
+    else:
+        counts = [int(np.sum(np.isfinite(hz_mat[k]))) for k in range(n_peaks)]
+        best_k = int(np.argmax(counts))
+        fin = np.where(np.isfinite(hz_mat[best_k]))[0]
+        if len(fin) < 64:
+            return [(0.0, min(80.0, f_cap))], "fallback_broadband"
+        i0, i1 = int(fin[0]), int(fin[-1]) + 1
+        x = np.interp(np.arange(i0, i1), fin, hz_mat[best_k, fin])
+        x -= float(np.mean(x))
+        nper = min(nperseg_target, len(x))
+        f_common, spec_ref = welch(
+            x, fs=fs, window="hann", nperseg=nper, noverlap=nper // 2, nfft=max(1024, nper * 2)
+        )
+        filter_mode = "single_peak_psd_auto"
+
+    nf_mask = (f_common >= min(130.0, 0.55 * nyq)) & (f_common <= min(220.0, 0.90 * nyq))
+    if int(np.sum(nf_mask)) < 16:
+        nf_mask = f_common >= 0.6 * nyq
+    nf_vals = spec_ref[nf_mask]
+    nf_med = float(np.median(nf_vals))
+    nf_mad = float(np.median(np.abs(nf_vals - nf_med))) * 1.4826
+
+    peak_max = float(np.max(spec_ref[f_common <= f_cap])) if np.any(f_common <= f_cap) else 0.0
+    if peak_max <= 1e-20:
+        return [(0.0, min(80.0, f_cap))], "fallback_broadband"
+
+    thresh = max(nf_med + cfg.cospec_snr_thresh * max(nf_mad, nf_med * 0.5, 1e-12), 0.003 * peak_max)
+    active = (f_common <= f_cap) & ((spec_ref > thresh) | (f_common <= cfg.cospec_base_low_hz))
+
+    idx = np.where(active)[0]
+    if len(idx) == 0:
+        return [(0.0, min(80.0, f_cap))], "fallback_broadband"
+
+    raw_bands: List[Tuple[float, float]] = []
+    start_i = idx[0]
+    prev_i = idx[0]
+    for k in idx[1:]:
+        if k == prev_i + 1:
+            prev_i = k
+        else:
+            lo = max(0.0, float(f_common[start_i]) - cfg.cospec_guard_hz)
+            hi = min(f_cap, float(f_common[prev_i]) + cfg.cospec_guard_hz)
+            raw_bands.append((lo, hi))
+            start_i = k
+            prev_i = k
+    raw_bands.append(
+        (max(0.0, float(f_common[start_i]) - cfg.cospec_guard_hz), min(f_cap, float(f_common[prev_i]) + cfg.cospec_guard_hz))
+    )
+
+    merged: List[Tuple[float, float]] = [raw_bands[0]]
+    for lo, hi in raw_bands[1:]:
+        if lo <= merged[-1][1] + 2.0:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+
+    return merged, filter_mode
+
+
+def _apply_multiband_zero_phase_filter(
     t_grid: np.ndarray,
     delta: np.ndarray,
     f_ref_mid: float,
-    cutoff_hz: float = 75.0,
-    spike_hz: float = 35.0,
-) -> np.ndarray:
+    bands_hz: List[Tuple[float, float]],
+    taper_hz: float = 2.0,
+    spike_hz: float = 45.0,
+) -> Tuple[np.ndarray, float]:
     """
-    防线 4：3 点 Hampel 去孤立尖刺（不削平 50 Hz 波峰）+ 4 阶零相位 Butterworth 低通。
+    3 点 Hampel 去孤立尖刺 + 镜像延拓 + 余弦平滑过渡零相位多频带频域滤波。
+    返回: (delta_filtered, out_of_band_noise_ratio)
     """
-    if len(t_grid) < 16:
-        return delta
+    n = len(delta)
+    if n < 16 or not bands_hz:
+        return delta - float(np.mean(delta)), 0.0
+
     d_clean = delta.copy()
     med3 = median_filter(d_clean, size=3, mode="nearest")
     is_spike = np.abs(d_clean - med3) * f_ref_mid > spike_hz
     d_clean[is_spike] = med3[is_spike]
-
-    if cutoff_hz <= 0.0:
-        d_clean -= float(np.mean(d_clean))
-        return d_clean
+    d_clean -= float(np.mean(d_clean))
 
     dt = float(np.median(np.diff(t_grid)))
     if dt <= 0.0:
-        return d_clean
-    nyq = 0.5 / dt
-    if cutoff_hz >= 0.95 * nyq:
-        d_clean -= float(np.mean(d_clean))
-        return d_clean
+        return d_clean, 0.0
 
-    sos = butter(4, cutoff_hz / nyq, btype="low", output="sos")
-    padlen = min(3 * (2 * sos.shape[0] + 1), len(d_clean) - 1)
-    d_filt = sosfiltfilt(sos, d_clean, padlen=padlen)
+    # 计算滤波前空带噪声占比 (审计指标)
+    ff_raw = np.fft.rfftfreq(n, d=dt)
+    p_raw = np.abs(np.fft.rfft(d_clean * np.hanning(n))) ** 2
+    in_mask = np.zeros(len(ff_raw), dtype=bool)
+    for lo, hi in bands_hz:
+        in_mask |= (ff_raw >= max(0.0, lo - taper_hz)) & (ff_raw <= hi + taper_hz)
+    tot_p = float(np.sum(p_raw[1:]))
+    noise_ratio = float(np.sum(p_raw[1:][~in_mask[1:]]) / tot_p) if tot_p > 1e-30 else 0.0
+
+    # 镜像延拓 + 严格零相位频域余弦过渡滤波
+    pad = min(256, n - 1)
+    d_pad = np.pad(d_clean, (pad, pad), mode="reflect")
+    n_pad = len(d_pad)
+    ff = np.fft.rfftfreq(n_pad, d=dt)
+    spec = np.fft.rfft(d_pad)
+
+    H = np.zeros_like(ff, dtype=np.float64)
+    for lo, hi in bands_hz:
+        m_band = np.zeros_like(ff, dtype=np.float64)
+        m_band[(ff >= lo) & (ff <= hi)] = 1.0
+        if lo > 0.0 and taper_hz > 0.0:
+            lo_edge = max(0.0, lo - taper_hz)
+            m_lo = (ff >= lo_edge) & (ff < lo)
+            m_band[m_lo] = 0.5 * (1.0 - np.cos(np.pi * (ff[m_lo] - lo_edge) / max(lo - lo_edge, 1e-6)))
+        if taper_hz > 0.0:
+            hi_edge = hi + taper_hz
+            m_hi = (ff > hi) & (ff <= hi_edge)
+            m_band[m_hi] = 0.5 * (1.0 + np.cos(np.pi * (ff[m_hi] - hi) / max(hi_edge - hi, 1e-6)))
+        H = np.maximum(H, m_band)
+
+    d_filt_pad = np.fft.irfft(spec * H, n=n_pad)
+    d_filt = d_filt_pad[pad : pad + n]
     d_filt -= float(np.mean(d_filt))
-    return d_filt
+    return d_filt, noise_ratio
 
 
 def _global_offset_aligned_fusion(
@@ -686,7 +834,6 @@ def _global_offset_aligned_fusion(
     offsets = np.zeros(n_peaks, dtype=np.float64)
     peak_cons_w = np.ones(n_peaks, dtype=np.float64)
 
-    # 平稳峰权重：用各峰活跃帧中位权重替代逐帧瑞利涨落，杜绝 2 峰投票反复横跳
     w_base = np.zeros_like(w_mat)
     for k in range(n_peaks):
         m = np.isfinite(delta_mat[k]) & (w_mat[k] > 0)
@@ -703,20 +850,19 @@ def _global_offset_aligned_fusion(
             if np.any(m):
                 w_base[k, m] = float(np.median(w_mat[k, m]))
 
-    # 局部平滑度权重（82 ms 二阶差分）
     w_local_sm = _compute_local_smooth_weights(
         delta_mat,
         f_ref_mid=f_ref_mid,
         win_pts=cfg.local_smooth_win_pts,
+        exempt_hz=cfg.local_acc_exempt_hz,
         jitter_scale_hz=cfg.local_jitter_scale_hz,
     )
 
     delta_cm = np.zeros(n_t, dtype=np.float64)
     n_active = np.zeros(n_t, dtype=np.int32)
     reject_d = cfg.frame_outlier_reject_hz / max(f_ref_mid, 1.0)
-    agree_d = 30.0 / max(f_ref_mid, 1.0)
 
-    for it in range(max(1, cfg.global_align_inner_iters)):
+    for _ in range(max(1, cfg.global_align_inner_iters)):
         eff_w = w_base * w_local_sm * peak_cons_w[:, None]
         for ti in range(n_t):
             v = delta_mat[:, ti] - offsets
@@ -728,16 +874,11 @@ def _global_offset_aligned_fusion(
             if n_act == 1:
                 delta_cm[ti] = float(v[m][0])
             elif n_act == 2:
-                vm, wm = v[m], w[m]
-                # 两峰一致 (<=30 Hz) 时按平滑度加权平均；分歧较大时锁向更平滑/权重更高的一颗，不做折中平均
-                if abs(float(vm[0] - vm[1])) <= agree_d:
-                    delta_cm[ti] = float(np.sum(wm * vm) / np.sum(wm))
-                else:
-                    delta_cm[ti] = float(vm[int(np.argmax(wm))])
+                # 严格无阶跃加权中位数（由局部平滑度权重自然主导接管）
+                delta_cm[ti] = _weighted_median(v[m], w[m])
             elif n_act >= 3:
                 vm, wm = v[m], w[m]
                 med_v = _weighted_median(vm, wm)
-                # 防线 3：帧级离群硬剔除，挡掉局部 1 秒跳抓峰
                 inlier = np.abs(vm - med_v) <= reject_d
                 if int(np.sum(inlier)) >= 2:
                     vi, wi = vm[inlier], wm[inlier]
@@ -786,12 +927,16 @@ def _stage2_global_single_peak_align(
     t_init: np.ndarray,
     delta_init: np.ndarray,
     cfg: FieldTrackConfig,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict, str, str, float]:
     t_curr = t_init.copy()
     delta_curr = delta_init.copy()
     t_fine = t_curr
     n_active = np.zeros(len(t_curr), dtype=np.int32)
     cum_offsets_hz = {idx: 0.0 for idx in single_indices}
+
+    filter_mode = "none"
+    filter_bands_str = ""
+    cm_noise_ratio = 0.0
 
     for it in range(max(1, cfg.fine_max_iters)):
         psi_curr = build_common_mode_psi(t_curr, delta_curr, len(iq_data), fs)
@@ -844,9 +989,20 @@ def _stage2_global_single_peak_align(
 
         interp_base = PchipInterpolator(t_curr, delta_curr, extrapolate=True)
         delta_base_on_fine = interp_base(np.clip(t_fine, float(t_curr[0]), float(t_curr[-1])))
-        delta_total = delta_base_on_fine + delta_res
-        delta_total = _hampel_and_lowpass_delta(
-            t_fine, delta_total, f_ref_mid=f_mid, cutoff_hz=cfg.fine_lowpass_hz
+
+        # 构造各参考峰对齐后的总相对频漂矩阵，用于单注入同相共谱自适应选带
+        delta_total_mat = delta_base_on_fine[None, :] + (delta_mat - offsets_res[:, None])
+        bands_hz, filter_mode = _discover_adaptive_passbands(t_fine, delta_total_mat, f_mid, cfg)
+        filter_bands_str = _format_bands(bands_hz)
+
+        delta_total_raw = delta_base_on_fine + delta_res
+        delta_total, cm_noise_ratio = _apply_multiband_zero_phase_filter(
+            t_fine,
+            delta_total_raw,
+            f_ref_mid=f_mid,
+            bands_hz=bands_hz,
+            taper_hz=cfg.cospec_taper_hz,
+            spike_hz=cfg.hampel_spike_hz,
         )
 
         res_p98_hz = float(np.percentile(np.abs(delta_res), 98) * f_mid) if len(delta_res) > 0 else 0.0
@@ -856,7 +1012,7 @@ def _stage2_global_single_peak_align(
         if res_p98_hz < cfg.fine_converge_hz:
             break
 
-    return t_curr, delta_curr, n_active, cum_offsets_hz
+    return t_curr, delta_curr, n_active, cum_offsets_hz, filter_mode, filter_bands_str, cm_noise_ratio
 
 
 def _stage2_roi_xcorr_fallback(
@@ -868,7 +1024,7 @@ def _stage2_roi_xcorr_fallback(
     t_init: np.ndarray,
     delta_init: np.ndarray,
     cfg: FieldTrackConfig,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str, str, float]:
     t_curr = t_init.copy()
     delta_curr = delta_init.copy()
 
@@ -879,6 +1035,9 @@ def _stage2_roi_xcorr_fallback(
 
     t_fine = t_curr
     n_rois_used = len(rois_fine)
+    filter_mode = "fallback_psd_auto"
+    filter_bands_str = ""
+    cm_noise_ratio = 0.0
 
     for _ in range(2):
         psi_curr = build_common_mode_psi(t_curr, delta_curr, len(iq_data), fs)
@@ -959,13 +1118,20 @@ def _stage2_roi_xcorr_fallback(
             max_jump_bins=max(12, int(round((250.0 / f_mid) / d_res_step))),
         )
         interp_base = PchipInterpolator(t_curr, delta_curr, extrapolate=True)
-        delta_total = interp_base(np.clip(t_fine, float(t_curr[0]), float(t_curr[-1]))) + delta_res
-        delta_total = _hampel_and_lowpass_delta(
-            t_fine, delta_total, f_ref_mid=f_mid, cutoff_hz=cfg.fine_lowpass_hz
+        delta_total_raw = interp_base(np.clip(t_fine, float(t_curr[0]), float(t_curr[-1]))) + delta_res
+        bands_hz, filter_mode = _discover_adaptive_passbands(t_fine, delta_total_raw[None, :], f_mid, cfg)
+        filter_bands_str = _format_bands(bands_hz)
+        delta_total, cm_noise_ratio = _apply_multiband_zero_phase_filter(
+            t_fine,
+            delta_total_raw,
+            f_ref_mid=f_mid,
+            bands_hz=bands_hz,
+            taper_hz=cfg.cospec_taper_hz,
+            spike_hz=cfg.hampel_spike_hz,
         )
         t_curr, delta_curr = t_fine, delta_total
 
-    return t_curr, delta_curr, np.full(len(t_curr), n_rois_used, dtype=np.int32)
+    return t_curr, delta_curr, np.full(len(t_curr), n_rois_used, dtype=np.int32), filter_mode, filter_bands_str, cm_noise_ratio
 
 
 def track_injection_field_drift(
@@ -1016,7 +1182,7 @@ def track_injection_field_drift(
     nn_gaps = compute_nearest_neighbor_gaps(peaks)
 
     if len(single_indices) >= cfg.min_single_peaks_for_align:
-        t_fine, delta_fine, n_f, offsets_hz = _stage2_global_single_peak_align(
+        t_fine, delta_fine, n_f, offsets_hz, f_mode, f_bands, f_nr = _stage2_global_single_peak_align(
             iq_data=iq_data,
             fs=fs,
             rf_center_freq=rf_center_freq,
@@ -1041,10 +1207,13 @@ def track_injection_field_drift(
             drift_rms_hz=float(np.std(df_hz)),
             drift_ptp_hz=float(np.ptp(df_hz)),
             aligned_offsets_hz=offsets_hz,
+            filter_mode=f_mode,
+            filter_bands_hz=f_bands,
+            cm_noise_ratio=f_nr,
         )
 
     rois_fb = rois[: cfg.max_rois_fallback]
-    t_fine, delta_fine, n_f = _stage2_roi_xcorr_fallback(
+    t_fine, delta_fine, n_f, f_mode, f_bands, f_nr = _stage2_roi_xcorr_fallback(
         iq_data=iq_data,
         fs=fs,
         rf_center_freq=rf_center_freq,
@@ -1067,4 +1236,7 @@ def track_injection_field_drift(
         f_ref_mid=f_mid,
         drift_rms_hz=float(np.std(df_hz)),
         drift_ptp_hz=float(np.ptp(df_hz)),
+        filter_mode=f_mode,
+        filter_bands_hz=f_bands,
+        cm_noise_ratio=f_nr,
     )

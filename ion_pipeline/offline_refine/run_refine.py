@@ -72,6 +72,9 @@ EXTRA_COLUMNS = [
     "drift_ptp_hz",
     "track_mode",
     "stft_npz_file",
+    "filter_mode",
+    "filter_bands_hz",
+    "cm_noise_ratio",
 ]
 
 SUMMARY_COLUMNS = [
@@ -90,6 +93,9 @@ SUMMARY_COLUMNS = [
     "elapsed_s",
     "status",
     "error",
+    "filter_mode",
+    "filter_bands_hz",
+    "cm_noise_ratio",
 ]
 
 ANOMALY_COLUMNS = [
@@ -286,6 +292,9 @@ def _save_peak_stft_npz(
         "err_pos_corr": np.float64(r.corr_err_pos),
         "res_slow_rms_hz": np.float64(r.res_slow_rms_hz),
         "is_anomalous_drift": np.int8(1 if r.is_anomalous_drift else 0),
+        "filter_mode": np.asarray(str(getattr(track_res, "filter_mode", ""))),
+        "filter_bands_hz": np.asarray(str(getattr(track_res, "filter_bands_hz", ""))),
+        "cm_noise_ratio": np.float64(getattr(track_res, "cm_noise_ratio", np.nan)),
     }
     if r.stft_raw_psd is not None:
         payload["psd_arrays_raw"] = r.stft_raw_psd.T.astype(np.float32)
@@ -630,6 +639,9 @@ def _process_single_job(
                     "drift_ptp_hz": _fmt_float(track_res.drift_ptp_hz, 2),
                     "track_mode": track_res.mode,
                     "stft_npz_file": stft_rel_map.get(p_idx, ""),
+                    "filter_mode": getattr(track_res, "filter_mode", ""),
+                    "filter_bands_hz": getattr(track_res, "filter_bands_hz", ""),
+                    "cm_noise_ratio": _fmt_float(getattr(track_res, "cm_noise_ratio", np.nan), 4),
                 }
             )
             out_rows.append(merged)
@@ -647,6 +659,9 @@ def _process_single_job(
                 "track_mode": track_res.mode,
                 "elapsed_s": f"{time.perf_counter() - t0:.2f}",
                 "status": "ok",
+                "filter_mode": getattr(track_res, "filter_mode", ""),
+                "filter_bands_hz": getattr(track_res, "filter_bands_hz", ""),
+                "cm_noise_ratio": _fmt_float(getattr(track_res, "cm_noise_ratio", np.nan), 4),
             }
         )
     except Exception as exc:
@@ -756,7 +771,7 @@ def main():
                     f"[{done_cnt:4d}/{total_jobs}] seq={seq_curr} | {s_row['csv_file']} | "
                     f"{s_row['status']} | mode={s_row['track_mode']} | "
                     f"tgt={s_row['n_target_peaks']}/{s_row['n_peaks']} ref={s_row['n_ref']} anom={s_row['n_anomalous']} | "
-                    f"drift={s_row['drift_rms_hz']}Hz | {s_row['elapsed_s']}s"
+                    f"drift={s_row['drift_rms_hz']}Hz | bands={s_row['filter_bands_hz']} | {s_row['elapsed_s']}s "
                     + (f" | {s_row['error']}" if s_row["error"] else "")
                 )
 
