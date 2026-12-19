@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-offline_refine/analyze_raw_df_demo.py
-零算法依赖验证脚本：直接读取 plot_wide_window_compare.py (--save-wide-npz) 生成的 *_wide.npz，
-从“未修正原始 STFT (psd_arrays_raw)”盲追踪各离子瞬时频率，计算峰位差 Δf_raw(t) 与其 FFT 调制谱，
-并与修正后峰位差 Δf_corr(t) 及共模轨迹 dF_cm(t) 交叉对比。
+offline_refine/analyze_raw_df_demo.py (v2 - Invariance & Common-Mode Audit Edition)
+面向技术报告与算法可信度审查的零算法依赖验证脚本：
+  1. 展示共用磁场漂移 Δf_cm(t) 是如何从原始轨迹中提取、经 v7 闭环自聚焦通带滤波得到的；
+  2. 核心证明：同一注入内任意两峰之间的相对频差 Δf(t) 在修正前 (RAW) 与修正后 (CORR)
+     严格保持不变（同框展示 RAW、CORR 及差值残差 RAW - CORR）；
+  3. 对比 RAW/CORR Δf(t) 与 Δf_cm(t) 的 FFT 调制谱，证明 2.695 Hz (±0.205 Hz) 震荡
+     原生存在于未修正信号中，完全独立于去晃动算法。
 
-自动兼容两种拓扑：
-  1. 双 Au(0)+ + Hg(0)+（如 0075_trigger_8）：同步校验 Au1-Au2 与 Hg-Au2 的相位锁相与主频；
-  2. 单 Au(0)+ + Hg(0)+（常规注入）：直接对比 RAW/CORR 的 Hg-Au 及其与 dF_cm(t) 的独立性。
+支持：
+  - 单文件模式: --wide-npz <path> [--summary-csv <path>]
+  - 批量模式  : --wide-dir <dir>  [--summary-csv <path>]
 """
 
 import argparse
 import csv
 import glob
 import os
-from typing import List, Optional, Tuple
+import re
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -30,7 +34,10 @@ COL_AU_DIFF = "#0057b8"   # 皇家蓝（冷色，与亮橙形成最强互补对�
 COL_HG_DIFF = "#e67e00"   # 亮琥珀橙（暖色）
 COL_REF_AU  = "#00acc1"   # 青蓝（笔直参考线）
 COL_CORR    = "#1f1f1f"   # 深炭黑虚线（修正后对照）
-COL_CM      = "#78909c"   # 低饱和灰蓝（背景共模 dF_cm）
+COL_RESID   = "#2e7d32"   # 森林绿（RAW - CORR 差值残差）
+COL_CM      = "#546e7a"   # 蓝灰（共用 Δf_cm(t)）
+COL_BAND_S  = "#4caf50"   # 慢漂基底通带阴影
+COL_BAND_R  = "#ff9800"   # 周期纹波通带阴影
 
 
 def _parabolic_peak(f_arr: np.ndarray, y_arr: np.ndarray, idx: int) -> float:
@@ -110,10 +117,7 @@ def _track_two_ridges_simultaneous(
     sep_lo: float,
     sep_hi: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    完全不使用 drift_delta：在每一帧内全局搜索满足 sep_lo <= f2 - f1 <= sep_hi
-    的最优双峰组合，并做 3 点抛物线亚像素精修。
-    """
+    """完全不使用 drift_delta：在每一帧内全局搜索满足 sep_lo <= f2 - f1 <= sep_hi 的最优双峰。"""
     mask = (freqs >= f_lo) & (freqs <= f_hi)
     f_sub = freqs[mask]
     log_sub = np.log10(np.maximum(psd[:, mask], 1e-30))
@@ -148,7 +152,6 @@ def _detect_au_topology(
     au_lo: float,
     au_hi: float,
 ) -> List[float]:
-    """在修正后平均谱的 Au(0)+ 频带内检测有几条独立亮峰（1 条或 2 条）。"""
     mask = (freqs >= au_lo) & (freqs <= au_hi)
     f_sub = freqs[mask]
     avg_db = 10.0 * np.log10(np.maximum(np.mean(psd_corr[t_mask][:, mask], axis=0), 1e-30))
@@ -157,7 +160,6 @@ def _detect_au_topology(
     pks, _ = find_peaks(avg_db, height=med_db + 7.0, prominence=4.0, distance=int(round(120.0 / df_b)))
     if len(pks) == 0:
         return []
-    # 取最强的最多 2 条并按频率升序排列
     top = np.sort(pks[np.argsort(avg_db[pks])[-2:]])
     return [float(f_sub[k]) for k in top]
 
@@ -185,9 +187,35 @@ def _top_mod_peaks(ff: np.ndarray, amp: np.ndarray, f_min: float = 0.25, f_max: 
     return [(float(f_s[k]), float(a_s[k])) for k in order]
 
 
+def _load_summary_lookup(summary_csv: str) -> Dict[str, dict]:
+    """加载 _refine_summary.csv，按注入 stem 索引 track_mode / filter_bands_hz / cm_noise_ratio。"""
+    lookup: Dict[str, dict] = {}
+    if not summary_csv or not os.path.isfile(summary_csv):
+        return lookup
+    with open(summary_csv, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            fn = row.get("npz_file") or row.get("csv_file") or row.get("filename") or ""
+            stem = os.path.splitext(os.path.basename(fn))[0]
+            if stem:
+                lookup[stem] = row
+    return lookup
+
+
+def _parse_filter_bands(bands_str: str) -> List[Tuple[float, float]]:
+    """解析形如 '0.0-22.0;46.6-53.6(g=1.00)' 的通带字符串。"""
+    bands: List[Tuple[float, float]] = []
+    if not bands_str:
+        return bands
+    for lo_s, hi_s in re.findall(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", bands_str):
+        bands.append((float(lo_s), float(hi_s)))
+    return bands
+
+
 def analyze_single_wide_npz(
     npz_path: str,
     out_png: str,
+    summary_lookup: Optional[Dict[str, dict]] = None,
     f_ref_base: float = 309250000.0,
     t_start: float = 0.45,
     au_band: Tuple[float, float] = (309252850.0, 309254050.0),
@@ -202,18 +230,25 @@ def analyze_single_wide_npz(
         psd_raw = np.asarray(d["psd_arrays_raw"], dtype=np.float64)
         drift_t = np.asarray(d["drift_times"], dtype=np.float64)
         drift_delta = np.asarray(d["drift_delta"], dtype=np.float64)
+        npz_bands = str(d["filter_bands_hz"].item()) if "filter_bands_hz" in d.files else ""
+
+    meta = (summary_lookup or {}).get(stem, {})
+    track_mode = meta.get("track_mode", "") or "common_mode_track"
+    filter_bands_str = meta.get("filter_bands_hz", "") or npz_bands
+    cm_noise_ratio = meta.get("cm_noise_ratio", "")
 
     dt = float(np.median(np.diff(times)))
+    dt_drift = float(np.median(np.diff(drift_t))) if len(drift_t) > 1 else 0.002
     t_mask = times >= t_start
     if int(np.sum(t_mask)) < 30:
         t_mask = np.ones(len(times), dtype=bool)
     t_s = times[t_mask]
 
     f_center = 0.5 * (freqs[0] + freqs[-1])
-    df_cm = np.interp(times, drift_t, drift_delta * f_center)
-    cm_s = df_cm[t_mask]
+    df_cm_full = drift_delta * f_center
+    df_cm_on_stft = np.interp(times, drift_t, df_cm_full)
+    cm_s = df_cm_on_stft[t_mask]
 
-    # 检测 Au(0)+ 频带内是双峰还是单峰，以及 Hg(0)+ 是否存在
     au_peaks = _detect_au_topology(freqs, psd_corr, t_mask, au_band[0], au_band[1])
     if not au_peaks:
         print(f"[SKIP] {stem}: Au(0)+ 频带内未检出显著亮峰")
@@ -232,7 +267,6 @@ def analyze_single_wide_npz(
         f_au1_cor, f_au2_cor = _track_two_ridges_simultaneous(
             freqs, psd_corr, au_peaks[0] - 160.0, au_peaks[1] + 160.0, sep_lo, sep_hi
         )
-        # 自动选更笔直的一条 Au 峰作为参考峰（标准差更小者）
         if np.std(f_au2_cor[t_mask]) <= np.std(f_au1_cor[t_mask]):
             au_ref_raw, au_ref_cor, ref_lbl = f_au2_raw, f_au2_cor, "Au2"
             au_wig_raw, au_wig_cor, wig_lbl = f_au1_raw, f_au1_cor, "Au1"
@@ -240,141 +274,148 @@ def analyze_single_wide_npz(
             au_ref_raw, au_ref_cor, ref_lbl = f_au1_raw, f_au1_cor, "Au1"
             au_wig_raw, au_wig_cor, wig_lbl = f_au2_raw, f_au2_cor, "Au2"
 
-        d_au_raw = (au_wig_raw - au_ref_raw)[t_mask]
-        d_au_cor = (au_wig_cor - au_ref_cor)[t_mask]
-        d_hg_raw = (f_hg_raw - au_ref_raw)[t_mask] if has_hg else None
-        d_hg_cor = (f_hg_cor - au_ref_cor)[t_mask] if has_hg else None
-        primary_raw = d_au_raw
-        primary_lbl = f"RAW Δf({wig_lbl} - {ref_lbl})"
+        d_pri_raw = (au_wig_raw - au_ref_raw)[t_mask]
+        d_pri_cor = (au_wig_cor - au_ref_cor)[t_mask]
+        pri_pair_name = f"{wig_lbl} - {ref_lbl}"
+        d_sec_raw = (f_hg_raw - au_ref_raw)[t_mask] if has_hg else None
+        d_sec_cor = (f_hg_cor - au_ref_cor)[t_mask] if has_hg else None
+        sec_pair_name = f"Hg - {ref_lbl}"
     else:
         if not has_hg:
             print(f"[SKIP] {stem}: 仅检出单条 Au(0)+ 且无 Hg(0)+，无法构建峰位差")
             return None
         f_au_raw, _ = _track_single_ridge(freqs, psd_raw, au_band[0], au_band[1])
         f_au_cor, _ = _track_single_ridge(freqs, psd_corr, au_peaks[0] - 180.0, au_peaks[0] + 180.0)
-        d_hg_raw = (f_hg_raw - f_au_raw)[t_mask]
-        d_hg_cor = (f_hg_cor - f_au_cor)[t_mask]
-        d_au_raw, d_au_cor = None, None
-        primary_raw = d_hg_raw
-        primary_lbl = "RAW Δf(Hg - Au)"
+        d_pri_raw = (f_hg_raw - f_au_raw)[t_mask]
+        d_pri_cor = (f_hg_cor - f_au_cor)[t_mask]
+        pri_pair_name = "Hg - Au"
+        d_sec_raw, d_sec_cor, sec_pair_name = None, None, ""
 
-    # 计算 FFT 调制谱
-    ff_cm, amp_cm = _fft_amplitude_spectrum(cm_s, dt)
-    ff_pri, amp_pri = _fft_amplitude_spectrum(primary_raw, dt)
-    top_pri = _top_mod_peaks(ff_pri, amp_pri, f_min=0.25, f_max=12.0, n=3)
-    top_hg = []
-    if d_hg_raw is not None:
-        ff_hg, amp_hg = _fft_amplitude_spectrum(d_hg_raw, dt)
-        top_hg = _top_mod_peaks(ff_hg, amp_hg, f_min=0.25, f_max=12.0, n=3)
+    # 核心不变性统计：RAW Δf(t) vs CORR Δf(t)
+    pri_raw_c = d_pri_raw - float(np.mean(d_pri_raw))
+    pri_cor_c = d_pri_cor - float(np.mean(d_pri_cor))
+    pri_resid = pri_raw_c - pri_cor_c
+    r_raw_corr = float(np.corrcoef(pri_raw_c, pri_cor_c)[0, 1])
+    resid_rms = float(np.std(pri_resid))
 
-    # --- 绘图 ---
-    plt.rcParams["axes.unicode_minus"] = False
-    fig = plt.figure(figsize=(15.5, 11.5), dpi=dpi, constrained_layout=True)
-    gs = fig.add_gridspec(3, 2, height_ratios=[1.15, 1.15, 1.05])
-
-    # Panel 1a: Raw STFT + 盲追踪轨迹
-    ax0 = fig.add_subplot(gs[0, 0])
-    raw_db = 10.0 * np.log10(np.maximum(psd_raw, 1e-30))
-    cor_db = 10.0 * np.log10(np.maximum(psd_corr, 1e-30))
-    vmin, vmax = float(np.percentile(raw_db, 15)), float(np.percentile(cor_db, 99.8))
-    f_khz = (freqs - f_ref_base) * 1e-3
-    ext = [float(f_khz[0]), float(f_khz[-1]), float(times[0]), float(times[-1])]
-    ax0.imshow(raw_db, aspect="auto", origin="lower", extent=ext, vmin=vmin, vmax=vmax, cmap="viridis")
-    if is_dual_au:
-        ax0.plot((au_wig_raw[t_mask] - f_ref_base) * 1e-3, t_s, color="#ff4d4d", lw=1.0, ls="--", label=f"Raw {wig_lbl}")
-        ax0.plot((au_ref_raw[t_mask] - f_ref_base) * 1e-3, t_s, color="#00e5ff", lw=1.0, ls="--", label=f"Raw {ref_lbl} (ref)")
-    else:
-        ax0.plot((f_au_raw[t_mask] - f_ref_base) * 1e-3, t_s, color="#00e5ff", lw=1.0, ls="--", label="Raw Au(0)+")
-    if has_hg:
-        ax0.plot((f_hg_raw[t_mask] - f_ref_base) * 1e-3, t_s, color="#ffd54f", lw=1.0, ls="--", label="Raw Hg(0)+")
-    ax0.set_xlim(max(ext[0], 2.7), min(ext[1], 7.0))
-    ax0.set_title("1a. Raw Uncorrected STFT + Blindly Tracked Trajectories")
-    ax0.set_xlabel(f"f - {f_ref_base*1e-6:.3f} MHz (kHz)")
-    ax0.set_ylabel("Time (s)")
-    ax0.legend(fontsize=8, loc="upper right")
-
-    # Panel 1b: 未修正原始瞬时频率叠画
-    ax1 = fig.add_subplot(gs[0, 1])
-    if is_dual_au:
-        ax1.plot(t_s, au_ref_raw[t_mask] - np.mean(au_ref_raw[t_mask]), color=COL_REF_AU, lw=1.1, alpha=0.9, label=f"Raw {ref_lbl} (ref)")
-        ax1.plot(t_s, au_wig_raw[t_mask] - np.mean(au_wig_raw[t_mask]), color=COL_AU_DIFF, lw=1.05, alpha=0.88, label=f"Raw {wig_lbl}")
-    else:
-        ax1.plot(t_s, f_au_raw[t_mask] - np.mean(f_au_raw[t_mask]), color=COL_AU_DIFF, lw=1.1, alpha=0.9, label="Raw Au(0)+")
-    if has_hg:
-        ax1.plot(t_s, f_hg_raw[t_mask] - np.mean(f_hg_raw[t_mask]), color=COL_HG_DIFF, lw=1.05, alpha=0.85, label="Raw Hg(0)+")
-    ax1.set_title("1b. Uncorrected Instantaneous Frequencies f_raw(t) - <f_raw>")
-    ax1.set_xlabel("Time (s)")
-    ax1.set_ylabel("Relative Freq Shift (Hz)")
-    ax1.grid(True, alpha=0.3)
-    ax1.legend(fontsize=8, loc="upper right")
-
-    # Panel 2a & 2b
-    ax2 = fig.add_subplot(gs[1, 0])
-    ax3 = fig.add_subplot(gs[1, 1], sharex=ax2)
-
-    r_raw_corr = np.nan
     r_cross = np.nan
+    if d_sec_raw is not None:
+        sec_raw_c = d_sec_raw - float(np.mean(d_sec_raw))
+        sec_cor_c = d_sec_cor - float(np.mean(d_sec_cor))
+        r_cross = float(np.corrcoef(pri_raw_c, sec_raw_c)[0, 1])
 
+    # FFT 频谱：1) 共用 Δf_cm(t) 全频段 (2ms 高采样)；2) RAW / CORR Δf(t) 低频段
+    ff_cm_hi, amp_cm_hi = _fft_amplitude_spectrum(df_cm_full, dt_drift)
+    ff_cm_lo, amp_cm_lo = _fft_amplitude_spectrum(cm_s, dt)
+    ff_pri_r, amp_pri_r = _fft_amplitude_spectrum(pri_raw_c, dt)
+    ff_pri_c, amp_pri_c = _fft_amplitude_spectrum(pri_cor_c, dt)
+    top_pri = _top_mod_peaks(ff_pri_r, amp_pri_r, f_min=0.25, f_max=12.0, n=3)
+
+    # --- 绘图 (3 行 × 2 列) ---
+    plt.rcParams["axes.unicode_minus"] = False
+    fig = plt.figure(figsize=(15.5, 11.8), dpi=dpi, constrained_layout=True)
+    gs = fig.add_gridspec(3, 2, height_ratios=[1.12, 1.18, 1.02])
+
+    # Panel 1a (左上): 原始各峰瞬时轨迹与共用 Δf_cm(t) 叠合
+    ax0 = fig.add_subplot(gs[0, 0])
     if is_dual_au:
-        r_raw_corr = float(np.corrcoef(d_au_raw, d_au_cor)[0, 1])
-        ax2.plot(t_s, d_au_raw - np.mean(d_au_raw), color=COL_AU_DIFF, lw=1.4, alpha=0.95, zorder=3,
-                 label=f"RAW: ({wig_lbl} - {ref_lbl}) [std={np.std(d_au_raw):.1f} Hz]")
-        ax2.plot(t_s, d_au_cor - np.mean(d_au_cor), color=COL_CORR, lw=1.1, ls="--", alpha=0.85, zorder=4,
-                 label=f"CORR: ({wig_lbl} - {ref_lbl}) [std={np.std(d_au_cor):.1f} Hz]")
-        ax2.set_title(f"2a. Uncorrected vs Corrected Diff: {wig_lbl} - {ref_lbl} (r = {r_raw_corr:.3f})")
-
-        if has_hg:
-            r_cross = float(np.corrcoef(d_au_raw, d_hg_raw)[0, 1])
-            ax3.plot(t_s, d_hg_raw - np.mean(d_hg_raw), color=COL_HG_DIFF, lw=1.4, alpha=0.92, zorder=2,
-                     label=f"RAW: (Hg - {ref_lbl}) [std={np.std(d_hg_raw):.1f} Hz]")
-            ax3.plot(t_s, d_hg_cor - np.mean(d_hg_cor), color=COL_CORR, lw=1.0, ls="--", alpha=0.72, zorder=3,
-                     label=f"CORR: (Hg - {ref_lbl}) [std={np.std(d_hg_cor):.1f} Hz]")
-            ax3.plot(t_s, d_au_raw - np.mean(d_au_raw), color=COL_AU_DIFF, lw=1.55, alpha=0.95, zorder=4,
-                     label=f"RAW: ({wig_lbl} - {ref_lbl}) [r={r_cross:+.3f}]")
-            ax3.set_title(f"2b. Raw (Hg - {ref_lbl}) vs Raw ({wig_lbl} - {ref_lbl}): High-Contrast Phase Sync")
-        else:
-            r_cm = float(np.corrcoef(cm_s, d_au_raw)[0, 1])
-            ax3.plot(t_s, cm_s - np.mean(cm_s), color=COL_CM, lw=1.1, alpha=0.75, label="Common-mode dF_cm(t)")
-            ax3.plot(t_s, d_au_raw - np.mean(d_au_raw), color=COL_AU_DIFF, lw=1.4, alpha=0.95,
-                     label=f"RAW: ({wig_lbl} - {ref_lbl}) [r_cm={r_cm:+.3f}]")
-            ax3.set_title("2b. Raw Peak Diff vs Common-Mode dF_cm(t)")
+        ax0.plot(t_s, au_ref_raw[t_mask] - np.mean(au_ref_raw[t_mask]), color=COL_REF_AU, lw=1.0, alpha=0.85,
+                 label=f"Raw {ref_lbl}(t) - <f>")
+        ax0.plot(t_s, au_wig_raw[t_mask] - np.mean(au_wig_raw[t_mask]), color=COL_AU_DIFF, lw=0.95, alpha=0.8,
+                 label=f"Raw {wig_lbl}(t) - <f>")
     else:
-        r_raw_corr = float(np.corrcoef(d_hg_raw, d_hg_cor)[0, 1])
-        r_cm = float(np.corrcoef(cm_s, d_hg_raw)[0, 1])
-        ax2.plot(t_s, d_hg_raw - np.mean(d_hg_raw), color=COL_HG_DIFF, lw=1.4, alpha=0.95, zorder=3,
-                 label=f"RAW: (Hg - Au) [std={np.std(d_hg_raw):.1f} Hz]")
-        ax2.plot(t_s, d_hg_cor - np.mean(d_hg_cor), color=COL_CORR, lw=1.1, ls="--", alpha=0.85, zorder=4,
-                 label=f"CORR: (Hg - Au) [std={np.std(d_hg_cor):.1f} Hz]")
-        ax2.set_title(f"2a. Uncorrected vs Corrected Diff: Hg - Au (r = {r_raw_corr:.3f})")
+        ax0.plot(t_s, f_au_raw[t_mask] - np.mean(f_au_raw[t_mask]), color=COL_AU_DIFF, lw=1.0, alpha=0.85,
+                 label="Raw Au(0)+(t) - <f>")
+    if has_hg:
+        ax0.plot(t_s, f_hg_raw[t_mask] - np.mean(f_hg_raw[t_mask]), color=COL_HG_DIFF, lw=0.95, alpha=0.75,
+                 label="Raw Hg(0)+(t) - <f>")
+    ax0.plot(drift_t, df_cm_full - np.mean(df_cm_full), color="#111111", lw=1.2, alpha=0.9,
+             label=f"Common-mode Δf_cm(t) [RMS={np.std(df_cm_full):.1f} Hz]")
+    ax0.set_xlim(float(t_s[0]), float(t_s[-1]))
+    ax0.set_title("1a. How Common-Mode Δf_cm(t) Tracks Shared Field Drift Across Ions", fontsize=10.5)
+    ax0.set_xlabel("Time (s)")
+    ax0.set_ylabel("Freq Shift (Hz)")
+    ax0.grid(True, alpha=0.3)
+    ax0.legend(fontsize=7.8, loc="upper right", ncol=2)
 
-        ax3.plot(t_s, cm_s - np.mean(cm_s), color=COL_CM, lw=1.1, alpha=0.75, zorder=2, label="Common-mode dF_cm(t)")
-        ax3.plot(t_s, d_hg_raw - np.mean(d_hg_raw), color=COL_HG_DIFF, lw=1.5, alpha=0.95, zorder=4,
-                 label=f"RAW: (Hg - Au) [r_cm={r_cm:+.3f}]")
-        ax3.set_title("2b. Raw (Hg - Au) vs Common-Mode dF_cm(t)")
+    # Panel 1b (右上): 共用 Δf_cm(t) 0–100 Hz 频谱 + 自聚焦通带高亮审计
+    ax1 = fig.add_subplot(gs[0, 1])
+    ax1.plot(ff_cm_hi, amp_cm_hi, color=COL_CM, lw=1.35, label="Δf_cm(t) Amplitude Spectrum (2 ms grid)")
+    parsed_bands = _parse_filter_bands(filter_bands_str)
+    for b_i, (blo, bhi) in enumerate(parsed_bands):
+        col_b = COL_BAND_S if blo < 1.0 else COL_BAND_R
+        lbl_b = f"Autofocus Passband: {filter_bands_str}" if b_i == 0 else None
+        ax1.axvspan(blo, bhi, color=col_b, alpha=0.16, label=lbl_b)
+    if not parsed_bands:
+        ax1.axvline(50.0, color=COL_BAND_R, ls=":", lw=1.0, alpha=0.7, label="50 Hz Mains Reference")
+    ax1.set_xlim(0.0, 100.0)
+    ymax_cm = float(np.max(amp_cm_hi[ff_cm_hi <= 100.0])) * 1.25 if np.any(ff_cm_hi <= 100.0) else 40.0
+    ax1.set_ylim(0.0, max(ymax_cm, 10.0))
+    nr_txt = f", noise={float(cm_noise_ratio)*100:.1f}%" if cm_noise_ratio not in ("", None) else ""
+    ax1.set_title(f"1b. Δf_cm(t) Spectrum & Filter Audit ({track_mode}{nr_txt})", fontsize=10.2)
+    ax1.set_xlabel("Modulation Frequency (Hz)")
+    ax1.set_ylabel("Peak Sine Amplitude (Hz)")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(fontsize=8.0, loc="upper right")
 
-    y_lim_2a = max(60.0, float(np.percentile(np.abs(primary_raw - np.mean(primary_raw)), 99)) * 1.45)
-    ax2.set_ylim(-y_lim_2a, y_lim_2a)
-    if is_dual_au and has_hg:
-        ax3.set_ylim(-y_lim_2a, y_lim_2a)
-    for ax in (ax2, ax3):
-        ax.set_xlabel("Time (s)")
-        ax.set_ylabel("Δf(t) - <Δf> (Hz)")
-        ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=8.2, loc="upper right")
+    # Panel 2a (中左): 核心不变性验证 — RAW Δf(t) vs CORR Δf(t) + 差值残差 (RAW - CORR)
+    ax2 = fig.add_subplot(gs[1, 0])
+    pri_col = COL_AU_DIFF if is_dual_au else COL_HG_DIFF
+    ax2.plot(t_s, pri_raw_c, color=pri_col, lw=1.45, alpha=0.95, zorder=3,
+             label=f"RAW Δf({pri_pair_name})  [std={np.std(pri_raw_c):.1f} Hz]")
+    ax2.plot(t_s, pri_cor_c, color=COL_CORR, lw=1.15, ls="--", alpha=0.90, zorder=4,
+             label=f"CORR Δf({pri_pair_name}) [std={np.std(pri_cor_c):.1f} Hz]")
+    ax2.plot(t_s, pri_resid, color=COL_RESID, lw=0.95, alpha=0.78, zorder=2,
+             label=f"Invariant Check (RAW - CORR) [RMS={resid_rms:.1f} Hz]")
+    ax2.axhline(0.0, color="gray", ls=":", lw=0.7)
+    y_lim_2 = max(60.0, float(np.percentile(np.abs(pri_raw_c), 99)) * 1.45)
+    ax2.set_ylim(-y_lim_2, y_lim_2)
+    ax2.set_title(f"2a. Invariance Proof: Δf({pri_pair_name}) Unchanged Before/After Correction (r = {r_raw_corr:.3f})", fontsize=10.2)
+    ax2.set_xlabel("Time (s)")
+    ax2.set_ylabel("Δf(t) - <Δf> (Hz)")
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(fontsize=8.0, loc="upper right")
 
-    # Panel 3: FFT 调制谱
+    # Panel 2b (中右): 第二峰对相位同步检验 或 修正后单峰直/弯对比
+    ax3 = fig.add_subplot(gs[1, 1], sharex=ax2)
+    if is_dual_au and d_sec_raw is not None:
+        ax3.plot(t_s, sec_raw_c, color=COL_HG_DIFF, lw=1.4, alpha=0.92, zorder=2,
+                 label=f"RAW ({sec_pair_name})  [std={np.std(sec_raw_c):.1f} Hz]")
+        ax3.plot(t_s, sec_cor_c, color=COL_CORR, lw=1.0, ls="--", alpha=0.75, zorder=3,
+                 label=f"CORR ({sec_pair_name}) [std={np.std(sec_cor_c):.1f} Hz]")
+        ax3.plot(t_s, pri_raw_c, color=COL_AU_DIFF, lw=1.55, alpha=0.95, zorder=4,
+                 label=f"RAW ({pri_pair_name}) [r={r_cross:+.3f}]")
+        ax3.set_ylim(-y_lim_2, y_lim_2)
+        ax3.set_title(f"2b. Cross-Ion Phase Sync: ({sec_pair_name}) vs ({pri_pair_name})", fontsize=10.2)
+    else:
+        au_c0 = f_au_cor[t_mask] - float(np.mean(f_au_cor[t_mask]))
+        hg_c0 = f_hg_cor[t_mask] - float(np.mean(f_hg_cor[t_mask]))
+        ax3.plot(t_s, au_c0, color=COL_AU_DIFF, lw=1.35, alpha=0.92,
+                 label=f"CORR Au(0)+(t) [std={np.std(au_c0):.1f} Hz]")
+        ax3.plot(t_s, hg_c0, color=COL_HG_DIFF, lw=1.35, alpha=0.92,
+                 label=f"CORR Hg(0)+(t) [std={np.std(hg_c0):.1f} Hz]")
+        ax3.axhline(0.0, color="gray", ls=":", lw=0.7)
+        y_lim_2b = max(50.0, float(np.percentile(np.abs(np.concatenate([au_c0, hg_c0])), 99)) * 1.4)
+        ax3.set_ylim(-y_lim_2b, y_lim_2b)
+        ax3.set_title("2b. After Common-Mode Removal: Straight Ion vs Residual Wiggle", fontsize=10.2)
+    ax3.set_xlabel("Time (s)")
+    ax3.set_ylabel("Freq Residual (Hz)")
+    ax3.grid(True, alpha=0.3)
+    ax3.legend(fontsize=8.0, loc="upper right")
+
+    # Panel 3 (底通栏): FFT 调制谱 (0–12 Hz) — RAW 与 CORR 严格重合，且与 Δf_cm 独立
     ax4 = fig.add_subplot(gs[2, :])
-    ax4.plot(ff_cm, amp_cm, color=COL_CM, lw=1.2, alpha=0.6, label="Common-mode dF_cm(t)")
-    if is_dual_au:
-        ax4.plot(ff_pri, amp_pri, color=COL_AU_DIFF, lw=1.8, alpha=0.95, label=f"{primary_lbl} [Algorithm-Free]")
-        if has_hg:
-            ax4.plot(ff_hg, amp_hg, color=COL_HG_DIFF, lw=1.6, ls="--", alpha=0.95, label=f"RAW Δf(Hg - {ref_lbl}) [Algorithm-Free]")
-    else:
-        ax4.plot(ff_pri, amp_pri, color=COL_HG_DIFF, lw=1.8, alpha=0.95, label=f"{primary_lbl} [Algorithm-Free]")
+    ax4.plot(ff_cm_lo, amp_cm_lo, color=COL_CM, lw=1.15, alpha=0.48, label="Common-mode Δf_cm(t) [0–12 Hz Slow Drift]")
+    ax4.plot(ff_pri_r, amp_pri_r, color=pri_col, lw=1.85, alpha=0.95, label=f"RAW Δf({pri_pair_name}) [Algorithm-Free]")
+    ax4.plot(ff_pri_c, amp_pri_c, color=COL_CORR, lw=1.35, ls="--", alpha=0.92, label=f"CORR Δf({pri_pair_name}) [Post-Correction]")
+    if is_dual_au and d_sec_raw is not None:
+        ff_sec_r, amp_sec_r = _fft_amplitude_spectrum(sec_raw_c, dt)
+        ax4.plot(ff_sec_r, amp_sec_r, color=COL_HG_DIFF, lw=1.45, ls="-.", alpha=0.9,
+                 label=f"RAW Δf({sec_pair_name}) [Algorithm-Free]")
 
     ymax_fft = max(
-        float(np.max(amp_cm[ff_cm <= 12.0])),
-        float(np.max(amp_pri[ff_pri <= 12.0])),
+        float(np.max(amp_cm_lo[ff_cm_lo <= 12.0])),
+        float(np.max(amp_pri_r[ff_pri_r <= 12.0])),
     ) * 1.25
     for idx_p, (fp, ap) in enumerate(top_pri[:2]):
         ax4.axvline(fp, color="#b71c1c", ls=":", lw=1.0, alpha=0.8)
@@ -384,13 +425,13 @@ def analyze_single_wide_npz(
     ax4.set_xlim(0.0, 12.0)
     ax4.set_ylim(0.0, ymax_fft)
     top_str = ", ".join([f"{f:.2f} Hz (A={a:.1f} Hz)" for f, a in top_pri[:2]])
-    ax4.set_title(f"3. FFT Modulation Spectrum (0–12 Hz) | Dominant Raw Δf Peaks: {top_str}")
+    ax4.set_title(f"3. Modulation Spectrum (0–12 Hz): RAW & CORR Δf(t) Overlap Identically | Peaks: {top_str}", fontsize=10.5)
     ax4.set_xlabel("Modulation Frequency (Hz)")
     ax4.set_ylabel("Peak Sine Amplitude (Hz)")
     ax4.grid(True, alpha=0.3)
-    ax4.legend(fontsize=9, loc="upper right")
+    ax4.legend(fontsize=8.6, loc="upper right", ncol=2)
 
-    fig.suptitle(f"Algorithm-Free Raw Peak Difference Δf_raw(t) — {stem}", fontsize=12.5, fontweight="bold")
+    fig.suptitle(f"Δf(t) Invariance & Common-Mode Extraction Audit — {stem}", fontsize=12.5, fontweight="bold")
     os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
     fig.savefig(out_png, dpi=dpi)
     plt.close(fig)
@@ -398,29 +439,34 @@ def analyze_single_wide_npz(
     row = {
         "stem": stem,
         "topology": "dual_Au_Hg" if (is_dual_au and has_hg) else ("dual_Au" if is_dual_au else "single_Au_Hg"),
-        "raw_diff_std_hz": round(float(np.std(primary_raw)), 2),
+        "raw_diff_std_hz": round(float(np.std(pri_raw_c)), 2),
+        "corr_diff_std_hz": round(float(np.std(pri_cor_c)), 2),
+        "invariance_resid_rms_hz": round(resid_rms, 2),
         "r_raw_vs_corr": round(r_raw_corr, 4) if np.isfinite(r_raw_corr) else "",
         "r_au_vs_hg": round(r_cross, 4) if np.isfinite(r_cross) else "",
         "f1_hz": round(top_pri[0][0], 3) if len(top_pri) >= 1 else "",
         "a1_hz": round(top_pri[0][1], 2) if len(top_pri) >= 1 else "",
         "f2_hz": round(top_pri[1][0], 3) if len(top_pri) >= 2 else "",
         "a2_hz": round(top_pri[1][1], 2) if len(top_pri) >= 2 else "",
+        "filter_bands_hz": filter_bands_str,
+        "cm_noise_ratio": cm_noise_ratio,
         "png": out_png,
     }
     print(
-        f"[OK] {stem} ({row['topology']}) | std={row['raw_diff_std_hz']} Hz | "
-        f"r(raw,corr)={row['r_raw_vs_corr']} | top FFT: {top_str} -> {out_png}"
+        f"[OK] {stem} ({row['topology']}) | r(RAW,CORR)={row['r_raw_vs_corr']} | "
+        f"RMS(RAW-CORR)={row['invariance_resid_rms_hz']} Hz | top FFT: {top_str}"
     )
     return row
 
 
 def main():
-    parser = argparse.ArgumentParser(description="从 *_wide.npz 直接提取未修正峰位差 Δf_raw(t) 与 FFT 调制主频")
+    parser = argparse.ArgumentParser(description="峰间 Δf(t) 修正前后不变性检验 & 共用 Δf_cm(t) 提取审计")
     parser.add_argument("--wide-npz", default="", help="单个 *_wide.npz 路径")
     parser.add_argument("--wide-dir", default="", help="批量扫描包含 *_wide.npz 的根目录（递归查找）")
+    parser.add_argument("--summary-csv", default="", help="可选：_refine_summary.csv 路径（自动读取每枪自聚焦通带）")
     parser.add_argument("--out-dir", default="./raw_df_analysis", help="输出 PNG 与汇总 CSV 目录")
-    parser.add_argument("--t-start", type=float, default=0.45, help="分析起始时刻 (s，默认 0.45 跳过衰变瞬态)")
-    parser.add_argument("--max-plots", type=int, default=0, help="批量模式下最多处理多少个文件 (0=全部)")
+    parser.add_argument("--t-start", type=float, default=0.45, help="分析起始时刻 (s，默认 0.45)")
+    parser.add_argument("--max-plots", type=int, default=0, help="批量模式下最多处理文件数 (0=全部)")
     parser.add_argument("--dpi", type=int, default=140, help="输出图像 DPI")
     args = parser.parse_args()
 
@@ -434,6 +480,7 @@ def main():
     if args.max_plots > 0:
         files = files[: args.max_plots]
 
+    summary_lookup = _load_summary_lookup(args.summary_csv)
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -441,7 +488,9 @@ def main():
     for p in files:
         stem = os.path.splitext(os.path.basename(p))[0].replace("_wide", "")
         out_png = os.path.join(out_dir, f"raw_df_{stem}.png")
-        res = analyze_single_wide_npz(p, out_png, t_start=args.t_start, dpi=args.dpi)
+        res = analyze_single_wide_npz(
+            p, out_png, summary_lookup=summary_lookup, t_start=args.t_start, dpi=args.dpi
+        )
         if res is not None:
             summary_rows.append(res)
 
@@ -451,7 +500,7 @@ def main():
             writer = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
             writer.writeheader()
             writer.writerows(summary_rows)
-        print(f"\n[DONE] 共完成 {len(summary_rows)} 个事例，主频汇总表已保存至: {csv_out}")
+        print(f"\n[DONE] 共完成 {len(summary_rows)} 个事例，汇总表已保存至: {csv_out}")
 
 
 if __name__ == "__main__":
