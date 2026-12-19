@@ -66,6 +66,7 @@ python offline_refine/analyze_raw_df_demo.py \
 	--out-dir OUTPUT_DIR
 # 2. for total 
 python offline_refine/analyze_raw_df_demo.py \
-	--wide-dir <DIR of *_wide.npz (generate from the dignose step 1) files>
-	--out-dir OUTPUT_DIR
+	--wide-dir <DIR of *_wide.npz (generate from the dignose step 1) files> \
+	--summary-csv OUTPUT_DIR/_refine_summary.csv \
+	--out-dir OUTPUT_DIR/raw_df_analysis
 ```
