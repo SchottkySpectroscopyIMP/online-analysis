@@ -466,6 +466,9 @@ def _process_single_job(
         "elapsed_s": "",
         "status": "ok",
         "error": "",
+        "filter_mode": "",
+        "filter_bands_hz": "",
+        "cm_noise_ratio": "",
     }
     anomalies: List[Dict] = []
     ordered_out_rows: List[Tuple[int, Dict]] = []
@@ -771,7 +774,7 @@ def main():
                     f"[{done_cnt:4d}/{total_jobs}] seq={seq_curr} | {s_row['csv_file']} | "
                     f"{s_row['status']} | mode={s_row['track_mode']} | "
                     f"tgt={s_row['n_target_peaks']}/{s_row['n_peaks']} ref={s_row['n_ref']} anom={s_row['n_anomalous']} | "
-                    f"drift={s_row['drift_rms_hz']}Hz | bands={s_row['filter_bands_hz']} | {s_row['elapsed_s']}s "
+                    f"drift={s_row['drift_rms_hz']}Hz | bands={s_row.get('filter_bands_hz', '')} | {s_row['elapsed_s']}s "
                     + (f" | {s_row['error']}" if s_row["error"] else "")
                 )
 
