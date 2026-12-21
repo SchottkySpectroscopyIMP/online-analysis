@@ -51,10 +51,10 @@ python -m offline_refine.run_refine \
 1. Test results of specified .csv file
 ```Powershell
 python -m offline_refine.plot_wide_window_compare \
-	--out-dir <output .png path> \
+	--out-dir OUTPUT_DIR \
 	--data-dir DATA_DIR \
 	--save-wide-npz \
-	--pdf <output .pdf for total>
+	--pdf OUTPUT_DIR/all_shots.pdf
 	--workers 4
 ```
 
@@ -62,11 +62,16 @@ python -m offline_refine.plot_wide_window_compare \
 ```Powershell
 # 1. for only one shot
 python offline_refine/analyze_raw_df_demo.py \
-	--wide-npz <*_wide.npz (generate from the dignose step 1) path>
-	--out-dir OUTPUT_DIR
+	--wide-dir OUTPUT_DIR/wide_stft_npz \
+	--summary-csv OUTPUT_DIR/_refine_summary.csv \
+	--refine-csv OUTPUT_DIR/<custom .csv name>_refined.csv
+	--out-dir OUTPUT_DIR/raw_df_analysis
+	--max-plots 1
 # 2. for total 
 python offline_refine/analyze_raw_df_demo.py \
-	--wide-dir <DIR of *_wide.npz (generate from the dignose step 1) files> \
+python offline_refine/analyze_raw_df_demo.py \
+	--wide-dir OUTPUT_DIR/wide_stft_npz \
 	--summary-csv OUTPUT_DIR/_refine_summary.csv \
+	--refine-csv OUTPUT_DIR/<custom .csv name>_refined.csv
 	--out-dir OUTPUT_DIR/raw_df_analysis
 ```
